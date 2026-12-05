@@ -11,6 +11,7 @@ import { DraftComposer } from '../DraftComposer';
 import { agentModelsQueryKey, loadAgentModels, readCachedAgentModels } from '../model-cache';
 import { Kitten } from './Kitten';
 import { greeting, pickKittenName, type KittenMood } from './companion-model';
+import { isAbsoluteWorkspacePath } from './adopt-model';
 import { anchorRect, burst, KITTEN_TRANSITION_NAME, prefersReducedMotion, useAnchor } from './effects';
 import { DEFAULT_KITTEN_NAME, useCompanion, useCompanionNav, type CompanionInfo } from './useCompanion';
 import { useCompanionStore, type HomeTarget } from './companion-store';
@@ -200,8 +201,8 @@ export function HomeStage({ agents, sessions, editorRef, onCreated, askUserQuest
 
   const startAdopt = () => {
     const nextCwd = cwd.trim();
-    if (nextCwd && !nextCwd.startsWith('/')) {
-      setError(L("工作目录请填绝对路径，例如 /Users/you/project", "Enter an absolute directory path, e.g., /Users/you/project"));
+    if (nextCwd && !isAbsoluteWorkspacePath(nextCwd)) {
+      setError(L("工作目录请填绝对路径，例如 /Users/you/project 或 D:\\code", "Enter an absolute directory path, e.g., /Users/you/project or D:\\code"));
       return;
     }
     adopt.mutate();
@@ -289,7 +290,7 @@ export function HomeStage({ agents, sessions, editorRef, onCreated, askUserQuest
             {models.data?.warning && <p className="mt-1.5 break-words text-[11px] leading-4 text-amber-600 [overflow-wrap:anywhere]">{L("这个 Agent 的配置没读出来：", "Could not read Agent config:")}{models.data.warning}  {L("如果一直这样，先检查它是否已登录。", "If this persists, verify the Agent CLI is logged in.")}</p>}
             <div className="mt-4 text-[12.5px] font-medium text-zinc-600">{L("常驻目录", "Default Workspace")} <span className="font-normal text-zinc-400">{L("可选，派活时仍可指定别的目录", "Optional; you can still pick another directory per task")}</span></div>
             <div className="mt-2 flex min-w-0 max-w-full items-center gap-1.5">
-              <input list="adopt-workspaces" value={cwd} disabled={phase === 'adopting'} onChange={event => setCwd(event.target.value)} placeholder={defaultWorkspace ?? L("绝对路径，例如 /Users/you/project", "Absolute path, e.g., /Users/you/project")} aria-label={L("常驻目录", "Default Workspace")} title={cwd.trim() || defaultWorkspace || undefined} spellCheck={false} className="ui-field h-9 w-0 min-w-0 max-w-full flex-1 truncate rounded-xl border border-zinc-300 bg-white px-3 font-mono text-[12.5px] text-zinc-800 outline-none placeholder:font-sans placeholder:text-zinc-400 disabled:opacity-60"/>
+              <input list="adopt-workspaces" value={cwd} disabled={phase === 'adopting'} onChange={event => setCwd(event.target.value)} placeholder={defaultWorkspace ?? L("绝对路径，例如 /Users/you/project 或 D:\\code", "Absolute path, e.g., /Users/you/project or D:\\code")} aria-label={L("常驻目录", "Default Workspace")} title={cwd.trim() || defaultWorkspace || undefined} spellCheck={false} className="ui-field h-9 w-0 min-w-0 max-w-full flex-1 truncate rounded-xl border border-zinc-300 bg-white px-3 font-mono text-[12.5px] text-zinc-800 outline-none placeholder:font-sans placeholder:text-zinc-400 disabled:opacity-60"/>
               {capabilities.data?.directoryPicker && <button type="button" disabled={phase === 'adopting' || pickDirectory.isPending} onClick={() => pickDirectory.mutate()} title={pickDirectory.isPending ? L("选择中…", "Selecting…") : L("选择目录", "Browse")} aria-label={L("选择目录", "Browse")} className="grid h-9 w-9 shrink-0 place-items-center rounded-xl border border-zinc-200 text-zinc-500 transition-colors hover:border-zinc-300 hover:text-zinc-900 disabled:opacity-50">{pickDirectory.isPending ? <RefreshCw size={14} className="animate-spin"/> : <FolderOpen size={14}/>}</button>}
             </div>
             {cwd.trim() && <p className="mt-1.5 break-all font-mono text-[11.5px] leading-4 text-zinc-400" title={cwd.trim()}>{cwd.trim()}</p>}

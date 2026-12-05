@@ -8,7 +8,7 @@ import { I18nProvider, resetLocaleForTest } from '../i18n';
 import { sessionContextMenuEntries } from '../session-context-menu';
 import { SessionRowLeadingIcons } from '../sidebar-session-icon';
 import { AdoptSessionDialog, ReleaseSessionDialog } from './AdoptSessionDialog';
-import { buildAdoptPayload, findTaskForSession, indexTasksBySession, parseDoneWhenLines, resolveSessionAdoptState } from './adopt-model';
+import { buildAdoptPayload, findTaskForSession, indexTasksBySession, isAbsoluteWorkspacePath, parseDoneWhenLines, resolveSessionAdoptState } from './adopt-model';
 import { companionBubble, getSupervisionKindLabel } from './companion-model';
 
 const CJK_RE = /[\u4e00-\u9fff]/;
@@ -85,6 +85,27 @@ describe('adopt-model pure logic', () => {
     const open = baseTask({ id: 'atask_live', state: 'running' });
     expect(findTaskForSession([closed, open], 'ses_ord_1')?.id).toBe('atask_live');
     expect(indexTasksBySession([closed, open]).get('ses_ord_1')?.id).toBe('atask_live');
+  });
+
+  it('validates POSIX, Windows drive, UNC, and home-relative workspace paths', () => {
+    expect(isAbsoluteWorkspacePath('/Users/you/project')).toBe(true);
+    expect(isAbsoluteWorkspacePath('/')).toBe(true);
+    expect(isAbsoluteWorkspacePath('D:\\code')).toBe(true);
+    expect(isAbsoluteWorkspacePath('d:/code/agent-dock')).toBe(true);
+    expect(isAbsoluteWorkspacePath('C:\\')).toBe(true);
+    expect(isAbsoluteWorkspacePath('\\\\server\\share\\repo')).toBe(true);
+    expect(isAbsoluteWorkspacePath('~')).toBe(true);
+    expect(isAbsoluteWorkspacePath('~/code')).toBe(true);
+    expect(isAbsoluteWorkspacePath('~\\code')).toBe(true);
+
+    expect(isAbsoluteWorkspacePath('')).toBe(false);
+    expect(isAbsoluteWorkspacePath('   ')).toBe(false);
+    expect(isAbsoluteWorkspacePath('relative/path')).toBe(false);
+    expect(isAbsoluteWorkspacePath('./code')).toBe(false);
+    expect(isAbsoluteWorkspacePath('../code')).toBe(false);
+    expect(isAbsoluteWorkspacePath('D:code')).toBe(false);
+    expect(isAbsoluteWorkspacePath('\\\\server')).toBe(false);
+    expect(isAbsoluteWorkspacePath('~other/code')).toBe(false);
   });
 
   it('parses doneWhen lines and builds minimal one-click adopt payloads', () => {
