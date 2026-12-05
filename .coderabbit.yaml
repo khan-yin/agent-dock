@@ -1,0 +1,74 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+language: "zh-CN"
+tone_instructions: "保持简洁直接，优先指出真实 Bug、安全隐患、并发/资源泄漏与跨平台回归问题；说明问题原因、影响和最小修复建议，避免无意义的风格吹毛求疵。"
+
+reviews:
+  profile: "chill"
+  request_changes_workflow: false
+  high_level_summary: true
+  review_status: true
+  commit_status: true
+  collapse_walkthrough: false
+  changed_files_summary: true
+  sequence_diagrams: true
+  estimate_code_review_effort: true
+  poem: false
+
+  auto_review:
+    enabled: true
+    drafts: false
+    auto_incremental_review: true
+    ignore_title_keywords:
+      - "WIP"
+      - "DO NOT MERGE"
+      - "[skip review]"
+    base_branches:
+      - "main"
+
+  path_filters:
+    - "!pnpm-lock.yaml"
+    - "!**/dist/**"
+    - "!**/build/**"
+    - "!**/*.min.*"
+    - "!**/*.map"
+    - "!**/*.png"
+    - "!**/*.jpg"
+    - "!**/*.jpeg"
+    - "!**/*.webp"
+    - "!**/*.svg"
+    - "!**/*.ico"
+    - "!**/*.woff2"
+
+  path_instructions:
+    - path: "apps/server/**"
+      instructions: |
+        - 重点检查 Web 鉴权与作用域隔离（master token vs session token、`isLocalOwnerRequest`、WebSocket/SSE 鉴权）。
+        - 涉及文件读写与上传下载路由时，严格检查路径穿越、symlink 逃逸（realpath 校验）、Content-Type 与体量限制。
+        - 注意 SQLite 单连接并发安全（避免跨 await 持有未结束 statement 导致 connection busy）以及 SSE 流与子进程的关闭清理。
+        - 检查路径拼接、进程启停、信号处理是否同时兼容 Windows 与 macOS/Linux。
+    - path: "apps/web/**"
+      instructions: |
+        - 遵循 AGENTS.md 移动端布局约定：根容器使用 `h-[100dvh] overflow-hidden`，内部滚动区独立 `overflow-y-auto`，markdown 表格保持横向可滚。
+        - 检查 React Hooks 依赖、SSE/EventSource/定时器清理，以及竞态下的状态覆盖（如异步上传、会话切换）。
+        - 检查中英文双语文本一致性（`useBi` / `bi`）与 Markdown/HTML 渲染的 XSS 防护。
+    - path: "apps/desktop/**"
+      instructions: |
+        - 重点检查桌面壳进程生命周期管理、子进程退出清理、IPC 边界安全，以及 Windows/macOS 打包资源路径。
+    - path: "packages/**"
+      instructions: |
+        - ACPX 持久化 `session_options` 键名必须使用 `snake_case`，禁止将 `UPPER_SNAKE_CASE` 环境变量名直接写入 `acpx.session_options.env`（运行时变量使用 `agentdock_group_tools_url`、`agentdock_group_tools_token`）。
+        - 模型列表必须通过 ACP / provider `/models` 动态发现（或 `extraModels` 配置补充），不要硬编码模型列表。
+        - 关注公共协议类型的向后兼容、错误透传与流式解析边界。
+    - path: "**/*.test.{ts,tsx}"
+      instructions: |
+        - 确认测试完全隔离，不依赖也不污染本机运行中的正式 AgentDock daemon 或用户主目录数据，临时文件/子进程需在 teardown 中清理。
+
+chat:
+  auto_reply: true
+
+knowledge_base:
+  code_guidelines:
+    enabled: true
+    filePatterns:
+      - "AGENTS.md"
+      - "CLAUDE.md"
