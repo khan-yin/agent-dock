@@ -44,6 +44,8 @@ import { registerSourceRouterRoutes } from './sources-router/routes.js';
 import type { SourceRouterService } from './sources-router/service.js';
 import { registerTerminalWebSockets } from './terminal-ws.js';
 import { registerFsRoutes } from './fs-routes.js';
+import { expandPaperReadingAgentPrompt, registerPaperReadingRoutes } from './paper-reading/routes.js';
+import { PaperReadingStore } from './paper-reading/store.js';
 import { registerLlmRoutes, type LlmRoutesOptions } from './llm/service.js';
 import { registerSideChatConfigRoutes, type SideChatConfigService } from './side-chat-config.js';
 import { registerAskUserQuestionRoutes, type AskUserQuestionService } from './ask-user-question.js';
@@ -75,6 +77,7 @@ const contentTypes: Record<string, string> = {
   '.jpeg': 'image/jpeg',
   '.jpg': 'image/jpeg',
   '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
   '.json': 'application/json; charset=utf-8',
   '.jsonc': 'application/json; charset=utf-8',
   '.map': 'application/json; charset=utf-8',
@@ -755,6 +758,7 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
     ]);
     return { session, tasks, events, eventTotal, eventsTruncated: eventTotal > events.length };
   });
+  const paperReadingStore = new PaperReadingStore(join(homedir(), '.agentdock', 'paper-reading'));
   app.post<{ Params: { id: string }; Body: { prompt: string; mode?: 'queue' | 'interrupt'; origin?: string; clientMessageId?: string } }>('/api/sessions/:id/send', async (request, reply) => {
     const prompt = request.body?.prompt?.trim();
     const mode = request.body?.mode ?? 'queue';
@@ -764,10 +768,13 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
     // 客户端每次「用户按下发送」生成一次，网络重放/超时重试会原样带回：服务端据此返回同一个 task。
     const rawClientMessageId = request.body?.clientMessageId;
     const clientMessageId = typeof rawClientMessageId === 'string' && rawClientMessageId.trim().length > 0 && rawClientMessageId.trim().length <= 200 ? rawClientMessageId.trim() : undefined;
-    // 不带 origin / clientMessageId 时保持原来的三参调用：既避免无谓地把 prompt 复制成
+    const claim = (request as { webClaim?: { kind: 'master' | 'session' } }).webClaim;
+    const role: 'master' | 'session' = claim?.kind === 'session' ? 'session' : 'master';
+    const expandedAgentPrompt = await expandPaperReadingAgentPrompt(paperReadingStore, request.params.id, role, prompt);
+    // 不带 origin / clientMessageId / paperId 展开时保持原来的三参调用：既避免无谓地把 prompt 复制成
     // agentPrompt，也让既有调用方/测试看到的 dispatch 形态不变。
-    const task = origin || clientMessageId
-      ? await runtime.dispatch(request.params.id, prompt, mode, prompt, undefined, origin, clientMessageId)
+    const task = origin || clientMessageId || expandedAgentPrompt
+      ? await runtime.dispatch(request.params.id, prompt, mode, expandedAgentPrompt ?? prompt, undefined, origin, clientMessageId)
       : await runtime.dispatch(request.params.id, prompt, mode);
     return reply.code(202).send({ accepted: true, task });
   });
@@ -1062,6 +1069,7 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
     return reply.send(Readable.from(prepared.stream()));
   });
   await registerFsRoutes(app, runtime);
+  await registerPaperReadingRoutes(app, runtime, { store: paperReadingStore, llmService: options.llm?.service, streams });
   await registerLlmRoutes(app, options.llm, streams);
   if (options.sideChatConfig) registerSideChatConfigRoutes(app, options.sideChatConfig);
   if (options.outputPlugins) registerOutputPluginRoutes(app, options.outputPlugins);
@@ -1160,6 +1168,15 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
     const filename = `${Date.now()}-${randomBytes(6).toString('hex')}${ext}`;
     const filePath = join(uploadDir, filename);
     await writeFile(filePath, buffer);
+    if (originalName) {
+      const namesPath = join(uploadDir, '.upload-names.json');
+      try {
+        const raw = await readFile(namesPath, 'utf8').catch(() => '{}');
+        const map = JSON.parse(raw) as Record<string, string>;
+        map[filename] = originalName;
+        await writeFile(namesPath, JSON.stringify(map, null, 2), 'utf8');
+      } catch { /* non-fatal: upload itself already succeeded */ }
+    }
     return reply.code(201).send({
       path: filePath,
       url: `/api/sessions/${session.id}/uploads/${filename}`,
