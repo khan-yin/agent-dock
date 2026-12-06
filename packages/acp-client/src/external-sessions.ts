@@ -62,6 +62,7 @@ export async function listExternalSessions(agent: AgentConfig, options: ListExte
     env: { ...process.env, ...agent.env },
     stdio: ['pipe', 'pipe', 'pipe']
   });
+  const spawnError = observeSpawnError(child);
   const stderr: string[] = [];
   child.stderr.on('data', chunk => { if (stderr.length < 20) stderr.push(String(chunk)); });
   const stream = ndJsonStream(
@@ -84,7 +85,7 @@ export async function listExternalSessions(agent: AgentConfig, options: ListExte
     setTimeout(() => reject(new Error(`读取 ${agent.name} 会话列表超时（${timeoutMs}ms）`)), timeoutMs).unref();
   });
   try {
-    return await Promise.race([collect(connection, options), timer]);
+    return await Promise.race([collect(connection, options), timer, spawnError]);
   } catch (error) {
     const detail = meaningfulStderr(stderr);
     if (detail && error instanceof Error && !error.message.includes(detail)) error.message = `${error.message}：${detail.slice(0, 400)}`;
@@ -157,6 +158,7 @@ export async function loadExternalSessionTranscript(agent: AgentConfig, sessionI
     env: { ...process.env, ...agent.env },
     stdio: ['pipe', 'pipe', 'pipe']
   });
+  const spawnError = observeSpawnError(child);
   const stderr: string[] = [];
   child.stderr.on('data', chunk => { if (stderr.length < 20) stderr.push(String(chunk)); });
   const stream = ndJsonStream(
@@ -191,7 +193,7 @@ export async function loadExternalSessionTranscript(agent: AgentConfig, sessionI
     return { replayed: true, turns: turnsFromUpdates(updates) };
   };
   try {
-    return await Promise.race([replay(), timer]);
+    return await Promise.race([replay(), timer, spawnError]);
   } catch (error) {
     const detail = meaningfulStderr(stderr);
     const reason = describeAcpError(error);
@@ -275,10 +277,19 @@ export function describeAcpError(error: unknown): string {
   return error instanceof Error && error.message ? error.message : String(error);
 }
 
+function observeSpawnError(child: ChildProcessWithoutNullStreams): Promise<never> {
+  child.stdin.on('error', () => undefined);
+  const promise = new Promise<never>((_resolve, reject) => {
+    child.once('error', reject);
+  });
+  promise.catch(() => undefined);
+  return promise;
+}
+
 /** 结束一个临时 ACP 连接：先 SIGTERM，等它真的退出再返回，避免外部会话的 writer 锁没释放就去做下一步。 */
 async function terminateExternalChild(child: ChildProcessWithoutNullStreams, graceMs = 5_000): Promise<void> {
   try { child.stdin.end(); } catch { /* stdin already closed */ }
-  if (child.exitCode !== null || child.signalCode !== null) return;
+  if (!child.pid || child.exitCode !== null || child.signalCode !== null) return;
   await new Promise<void>(resolve => {
     const done = () => { clearTimeout(timer); resolve(); };
     const timer = setTimeout(() => { if (child.exitCode === null) child.kill('SIGKILL'); }, graceMs);

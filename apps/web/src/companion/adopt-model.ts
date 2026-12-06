@@ -10,6 +10,23 @@ export function isInternalSessionSource(source?: string | null): boolean {
   return Boolean(source && INTERNAL_SESSION_PREFIXES.some(prefix => source.startsWith(prefix)));
 }
 
+/**
+ * 校验工作目录是否为绝对路径（与服务端 `expandHomePath` + `path.isAbsolute` 对齐）：
+ * - POSIX 绝对路径：`/Users/you/project`
+ * - Windows 盘符绝对路径：`D:\code`、`D:/code`、`C:\`
+ * - Windows UNC 网络路径：`\\server\share`
+ * - 家目录简写：`~`、`~/project`、`~\project`
+ */
+export function isAbsoluteWorkspacePath(value: string): boolean {
+  const trimmed = value.trim();
+  if (!trimmed) return false;
+  if (trimmed.startsWith('/')) return true;
+  if (/^[a-zA-Z]:[\\/]/.test(trimmed)) return true;
+  if (/^\\\\[^\\]+\\[^\\]+/.test(trimmed)) return true;
+  if (trimmed === '~' || trimmed.startsWith('~/') || trimmed.startsWith('~\\')) return true;
+  return false;
+}
+
 /** 找出绑定到某个会话的便签（优先未关闭便签，其次最近一条）。 */
 export function findTaskForSession(tasks: readonly AssistantTask[] | undefined, sessionId: string): AssistantTask | undefined {
   if (!tasks?.length) return undefined;

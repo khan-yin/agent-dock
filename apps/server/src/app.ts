@@ -2,7 +2,7 @@ import Fastify from 'fastify';
 import cors from '@fastify/cors';
 import { readFile, mkdir, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { Readable } from 'node:stream';
-import { extname, join, resolve, sep } from 'node:path';
+import { extname, isAbsolute, join, posix, resolve, sep } from 'node:path';
 import { homedir } from 'node:os';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { monitorEventLoopDelay } from 'node:perf_hooks';
@@ -38,6 +38,7 @@ import { registerSelfUpdateRoutes, type SelfUpdateService } from './self-update.
 import { registerScheduleRoutes } from './schedules/routes.js';
 import type { ScheduleService } from './schedules/service.js';
 import { registerAssistantRoutes } from './assistant/routes.js';
+import { expandHomePath } from './assistant/cwd.js';
 import type { AssistantService } from './assistant/service.js';
 import { isSourceIngressRequest } from './sources-router/constants.js';
 import { registerSourceRouterRoutes } from './sources-router/routes.js';
@@ -117,6 +118,10 @@ function remoteAgentFor(agent: AgentConfig, host: string, cwd?: string): AgentCo
   }
   if (!supportsSshAgent(agent)) throw new RuntimeError('SSH_AGENT_UNSUPPORTED', `远端暂不支持 ${agent.name}（仅 Claude Code / Codex）`, 400);
   return wrapAgentForSsh(agent, host, cwd, { localCwd: process.cwd() });
+}
+
+function localAgentFor(agent: AgentConfig): AgentConfig {
+  return agent.cwd?.trim() ? { ...agent, cwd: expandHomePath(agent.cwd) } : agent;
 }
 
 const sshProbeCache = new Map<string, { at: number; value: Awaited<ReturnType<typeof probeSshHost>> }>();
@@ -697,10 +702,15 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
       if (!agentId || !externalSessionId) throw new RuntimeError('INVALID_IMPORT', 'agentId 与 externalSessionId 必填', 400);
       const configuredAgent = (await runtime.listAgents()).find(item => item.id === agentId);
       if (!configuredAgent) throw new RuntimeError('AGENT_NOT_FOUND', `Unknown agent: ${agentId}`, 404);
-      const cwd = request.body.cwd?.trim() || configuredAgent.cwd;
-      if (!cwd || !cwd.startsWith('/')) throw new RuntimeError('INVALID_IMPORT', '导入需要绝对路径的工作目录', 400);
       const sshHost = request.body.sshHost?.trim() || undefined;
-      const agent = sshHost ? remoteAgentFor(configuredAgent, sshHost, cwd) : configuredAgent;
+      const requestedCwd = request.body.cwd?.trim() || configuredAgent.cwd;
+      // Only a local import can expand `~` against this daemon's home directory.
+      const cwd = requestedCwd && !sshHost ? expandHomePath(requestedCwd) : requestedCwd;
+      // SSH commands run in a POSIX shell; local paths follow the daemon's OS.
+      if (!cwd || !(sshHost ? posix.isAbsolute(cwd) : isAbsolute(cwd))) {
+        throw new RuntimeError('INVALID_IMPORT', '导入需要绝对路径的工作目录', 400);
+      }
+      const agent = sshHost ? remoteAgentFor(configuredAgent, sshHost, cwd) : localAgentFor(configuredAgent);
       const mode = request.body.mode === 'session' ? 'session' : 'full';
       let importTurns: Awaited<ReturnType<typeof loadExternalSessionTranscript>>['turns'] | undefined;
       if (mode === 'full') {
@@ -939,7 +949,7 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
     try {
       // 上一次读历史的临时连接释放 writer 锁约需 1 秒：连点两次时短暂退避重试，而不是报「外部占用」。
       const load = async (agent: AgentConfig, session: Session) => {
-        const effective = session.sshHost ? remoteAgentFor(agent, session.sshHost, session.cwd) : agent;
+        const effective = session.sshHost ? remoteAgentFor(agent, session.sshHost, session.cwd) : localAgentFor(agent);
         for (let attempt = 1; ; attempt++) {
           try { return await loadExternalSessionTranscript(effective, session.sourceId!, session.cwd, { timeoutMs: 60_000 }); }
           catch (error) {

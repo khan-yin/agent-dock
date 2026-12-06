@@ -12,7 +12,7 @@ import { BUILTIN_COMPANION_PET, CompanionPetStore } from './companion-pets.js';
 import { HANDOFF_BRIEFING_MARKER, MAINTENANCE_MARKER, isHandoffExecuting, type HandoffAgentOption } from './lifecycle.js';
 import { discoverAgentModels } from '../agent-models.js';
 import { LarkAvatarResolutionError, larkAvatarResolutionHttpStatus } from '../lark-avatar/id-resolution.js';
-import { validateCwd } from './cwd.js';
+import { expandHomePath, validateCwd } from './cwd.js';
 import {
   findPendingSessionInteraction,
   formatPendingInteractionSignalSummary,
@@ -449,9 +449,10 @@ export class AssistantService {
    */
   async createMainSession(input: { agentId: string; cwd?: string; model?: string; reasoningEffort?: string; name?: string }) {
     this.lifecycle.assertIdle();
+    const cwd = input.cwd?.trim() ? expandHomePath(input.cwd) : undefined;
     const session = await this.runtime.start({
       agentId: input.agentId,
-      ...(input.cwd ? { cwd: input.cwd } : {}),
+      ...(cwd ? { cwd } : {}),
       ...(input.model ? { model: input.model } : {}),
       ...(input.reasoningEffort ? { reasoningEffort: input.reasoningEffort } : {}),
       source: 'assistant-main',
