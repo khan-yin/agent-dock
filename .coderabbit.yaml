@@ -71,8 +71,6 @@ chat:
   auto_reply: true
 
 knowledge_base:
-  learnings:
-    scope: local
   code_guidelines:
     enabled: true
     filePatterns:
