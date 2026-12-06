@@ -475,6 +475,27 @@ export function nearestZoteroColor(color: ArrayLike<number> | undefined | null):
   return best;
 }
 
+export interface PdfViewportLike {
+  width: number;
+  height: number;
+  convertToViewportPoint?: (x: number, y: number) => number[];
+  convertToViewportRectangle?: (rect: number[]) => number[];
+}
+
+/** 兼容 pdf.js v6（convertToViewportPoint）与旧版/单测 mock（convertToViewportRectangle）的矩形坐标变换。 */
+export function pdfRectToViewportRect(viewport: PdfViewportLike, pdfRect: number[]): [number, number, number, number] {
+  if (typeof viewport.convertToViewportRectangle === 'function') {
+    const [x1 = 0, y1 = 0, x2 = 0, y2 = 0] = viewport.convertToViewportRectangle(pdfRect);
+    return [x1, y1, x2, y2];
+  }
+  if (typeof viewport.convertToViewportPoint === 'function') {
+    const [x1 = 0, y1 = 0] = viewport.convertToViewportPoint(pdfRect[0] ?? 0, pdfRect[1] ?? 0);
+    const [x2 = 0, y2 = 0] = viewport.convertToViewportPoint(pdfRect[2] ?? 0, pdfRect[3] ?? 0);
+    return [x1, y1, x2, y2];
+  }
+  return [pdfRect[0] ?? 0, pdfRect[1] ?? 0, pdfRect[2] ?? 0, pdfRect[3] ?? 0];
+}
+
 /**
  * 解析 pdf.js `page.getAnnotations()` 返回的原生 PDF 标注（Highlight / Underline / Text），
  * 转换为归一化 0..1 矩形，使在 Zotero / Acrobat / iPad 上做过的高亮与批注打开即可见。
@@ -482,14 +503,14 @@ export function nearestZoteroColor(color: ArrayLike<number> | undefined | null):
 export function convertPdfJsAnnotationsToNative(
   rawAnnotations: any[],
   pageNumber: number,
-  viewport: { width: number; height: number; convertToViewportRectangle(rect: number[]): number[] }
+  viewport: PdfViewportLike
 ): NativePdfAnnotation[] {
   if (!Array.isArray(rawAnnotations) || viewport.width <= 0 || viewport.height <= 0) return [];
   const results: NativePdfAnnotation[] = [];
 
   const toNormalized = (pdfRect: number[]): PaperNormalizedRect | null => {
     if (!Array.isArray(pdfRect) || pdfRect.length < 4) return null;
-    const vpRect = viewport.convertToViewportRectangle(pdfRect);
+    const vpRect = pdfRectToViewportRect(viewport, pdfRect);
     const x1 = Math.max(0, Math.min(1, Math.min(vpRect[0]!, vpRect[2]!) / viewport.width));
     const x2 = Math.max(0, Math.min(1, Math.max(vpRect[0]!, vpRect[2]!) / viewport.width));
     const y1 = Math.max(0, Math.min(1, Math.min(vpRect[1]!, vpRect[3]!) / viewport.height));

@@ -386,7 +386,7 @@ export function PaperReaderPanel({
 
     void loadingTask.promise.then(async doc => {
       if (cancelled) {
-        void doc.destroy();
+        void doc.cleanup().catch(() => undefined);
         return;
       }
       setPdfDoc(doc);

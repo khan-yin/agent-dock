@@ -5,6 +5,7 @@ import { HoverTooltip } from '../HoverTooltip';
 import {
   convertPdfJsAnnotationsToNative,
   PAPER_COLOR_META,
+  pdfRectToViewportRect,
   type NativePdfAnnotation,
   type PaperAnnotation,
   type PaperNormalizedRect
@@ -187,7 +188,7 @@ export const PdfPageCanvas = memo(function PdfPageCanvas({
               const url = typeof a.url === 'string' && /^(https?:|mailto:)/i.test(a.url) ? a.url : undefined;
               const hasDest = a.dest !== undefined && a.dest !== null;
               if (!url && !hasDest) continue;
-              const [vx1, vy1, vx2, vy2] = viewport.convertToViewportRectangle(a.rect);
+              const [vx1, vy1, vx2, vy2] = pdfRectToViewportRect(viewport, a.rect);
               const left = Math.min(vx1, vx2) / viewport.width;
               const top = Math.min(vy1, vy2) / viewport.height;
               const w = Math.abs(vx2 - vx1) / viewport.width;

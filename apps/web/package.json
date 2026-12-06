@@ -33,7 +33,7 @@
     "katex": "^0.19.1",
     "lucide-react": "1.72.0",
     "mermaid": "^12.4.0",
-    "pdfjs-dist": "^5.7.284",
+    "pdfjs-dist": "^6.2.108",
     "prism-react-renderer": "2.4.1",
     "qrcode.react": "4.2.0",
     "react": "19.3.1",
