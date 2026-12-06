@@ -277,3 +277,134 @@ describe('固定主路由与显式会话路由模式切换', () => {
     expect(state().primarySessionId).toBeUndefined();
   });
 });
+
+describe('Paper Reading store actions', () => {
+  it('opens and reuses the single paper tab per session and supports citation page jump and prompt dispatch', () => {
+    state().setSession('ses-paper');
+    state().openPaperReader({ sessionId: 'ses-paper', filePath: '/tmp/mapreduce.pdf', title: 'MapReduce' });
+    expect(state().paneOpen).toBe(true);
+    expect(state().activeTabId).toBe('paper:ses-paper');
+    expect(state().tabs).toHaveLength(1);
+    expect(state().tabs[0]).toMatchObject({
+      id: 'paper:ses-paper',
+      kind: 'paper',
+      paperPath: '/tmp/mapreduce.pdf',
+      paperTitle: 'MapReduce',
+      paperNonce: 1,
+      title: 'MapReduce'
+    });
+
+    state().jumpPaperPage('ses-paper', 7);
+    expect(state().tabs[0]).toMatchObject({
+      paperPage: 7,
+      paperNonce: 2
+    });
+
+    state().dispatchPaperPrompt('ses-paper', 'Translate this', true);
+    expect(state().paperDispatches['ses-paper']).toMatchObject({
+      prompt: 'Translate this',
+      autoSend: true
+    });
+    state().clearPaperDispatch('ses-paper');
+    expect(state().paperDispatches['ses-paper']).toBeUndefined();
+  });
+
+  it('persists and restores Reading Mode pane state across reloads via localStorage', () => {
+    const storeMap = new Map<string, string>();
+    const fakeStorage = {
+      getItem: (key: string) => storeMap.get(key) ?? null,
+      setItem: (key: string, value: string) => { storeMap.set(key, value); },
+      removeItem: (key: string) => { storeMap.delete(key); },
+      clear: () => { storeMap.clear(); },
+      key: () => null,
+      length: 0
+    };
+    const prevWindow = (globalThis as any).window;
+    (globalThis as any).window = { localStorage: fakeStorage };
+    try {
+      state().setSession('ses-reload');
+      state().openPaperReader({ sessionId: 'ses-reload', paperId: 'bdfaa68d8984f0dc02beaca5', filePath: '/secret/home/attention.pdf', title: 'Attention', page: 4 });
+      expect(state().paneOpen).toBe(true);
+      // Host file path must never be persisted to localStorage
+      const rawStored = fakeStorage.getItem('agentdock:paper-reading:sessions:v1') ?? '';
+      expect(rawStored).not.toContain('/secret/home/attention.pdf');
+      expect(rawStored).toContain('bdfaa68d8984f0dc02beaca5');
+
+      // Simulate full page reload by resetting in-memory Zustand state
+      useDockStore.setState({
+        routeMode: 'root',
+        primarySessionId: undefined,
+        tabs: [],
+        paneViews: {},
+        paneOpen: false,
+        activeTabId: undefined
+      });
+
+      state().restoreFromUrl('ses-reload', undefined, 'session');
+      expect(state().paneOpen).toBe(true);
+      expect(state().activeTabId).toBe('paper:ses-reload');
+      expect(state().tabs[0]).toMatchObject({
+        id: 'paper:ses-reload',
+        kind: 'paper',
+        paperId: 'bdfaa68d8984f0dc02beaca5',
+        paperTitle: 'Attention',
+        paperPage: 4
+      });
+
+      // Explicitly closing the Reading Mode tab sets open=false so subsequent reloads stay closed
+      state().closeTab('paper:ses-reload');
+      useDockStore.setState({ tabs: [], paneViews: {}, paneOpen: false, activeTabId: undefined });
+      state().restoreFromUrl('ses-reload', undefined, 'session');
+      expect(state().paneOpen).toBe(false);
+    } finally {
+      if (prevWindow === undefined) delete (globalThis as any).window;
+      else (globalThis as any).window = prevWindow;
+    }
+  });
+
+  it('switches cleanly between two open paper tabs on cross-paper citation jumps and reopens closed papers', () => {
+    state().setSession('ses-multi');
+    state().openPaperReader({
+      sessionId: 'ses-multi',
+      paperId: 'aaaaaaaaaaaaaaaaaaaaaaaa',
+      filePath: '/papers/attention.pdf',
+      title: 'Attention Is All You Need',
+      page: 1
+    });
+    state().openPaperReader({
+      sessionId: 'ses-multi',
+      paperId: 'bbbbbbbbbbbbbbbbbbbbbbbb',
+      filePath: '/papers/mapreduce.pdf',
+      title: 'MapReduce',
+      page: 2,
+      newTab: true
+    });
+    expect(state().tabs).toHaveLength(2);
+    const [tabA, tabB] = state().tabs;
+    expect(state().activeTabId).toBe(tabB!.id);
+
+    // Clicking a citation belonging to Paper A (by paperId) while Tab B is active switches to Tab A
+    state().jumpPaperPage('ses-multi', 4, 'Scaled Dot-Product', 'aaaaaaaaaaaaaaaaaaaaaaaa', 'Attention Is All You Need');
+    expect(state().activeTabId).toBe(tabA!.id);
+    expect(state().tabs[0]).toMatchObject({ paperPage: 4, paperAnchorText: 'Scaled Dot-Product' });
+
+    // Cross-paper citation in the same reply using explicit 《MapReduce》 title switches back to Tab B
+    state().jumpPaperPage('ses-multi', 6, 'Fault Tolerance', undefined, 'MapReduce', undefined, 'MapReduce');
+    expect(state().activeTabId).toBe(tabB!.id);
+    expect(state().tabs[1]).toMatchObject({ paperPage: 6, paperAnchorText: 'Fault Tolerance' });
+
+    // Closing Tab A and clicking its citation automatically reopens Paper A at target page
+    state().closeTab(tabA!.id);
+    expect(state().tabs).toHaveLength(1);
+    state().jumpPaperPage('ses-multi', 3, 'Multi-Head Attention', 'aaaaaaaaaaaaaaaaaaaaaaaa', 'Attention Is All You Need');
+    expect(state().tabs).toHaveLength(2);
+    const reopened = state().tabs.find(t => t.paperId === 'aaaaaaaaaaaaaaaaaaaaaaaa');
+    expect(reopened).toMatchObject({
+      paperId: 'aaaaaaaaaaaaaaaaaaaaaaaa',
+      paperTitle: 'Attention Is All You Need',
+      paperPage: 3,
+      paperAnchorText: 'Multi-Head Attention'
+    });
+    expect(state().activeTabId).toBe(reopened!.id);
+  });
+});
