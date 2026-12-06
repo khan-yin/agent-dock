@@ -84,23 +84,15 @@ html[data-theme="dark"] .pr-page-citation:hover {
 .pr-citation-tip-quote {
   font-size: 11.5px;
   line-height: 1.45;
-  color: #27272a;
+  color: var(--theme-text-primary, rgb(var(--zinc-800)));
   word-break: break-word;
 }
 
 .pr-citation-tip-hint {
   font-size: 10px;
-  color: #71717a;
+  color: var(--theme-text-muted, rgb(var(--zinc-500)));
 }
 
 html[data-theme="dark"] .pr-citation-tip-meta {
   color: #f4be78;
-}
-
-html[data-theme="dark"] .pr-citation-tip-quote {
-  color: rgba(244, 244, 245, 0.92);
-}
-
-html[data-theme="dark"] .pr-citation-tip-hint {
-  color: rgba(161, 161, 170, 0.85);
 }
