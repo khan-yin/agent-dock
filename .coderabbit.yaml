@@ -13,6 +13,46 @@ reviews:
   sequence_diagrams: true
   estimate_code_review_effort: true
   poem: false
+  suggested_labels: true
+  auto_apply_labels: true
+
+  labeling_instructions:
+    - label: "feature"
+      instructions: "PR 引入新功能、新命令、新接口或显著能力增强时添加。"
+    - label: "fix"
+      instructions: "PR 修复 Bug、回归问题、边界异常或安全漏洞时添加。"
+    - label: "build"
+      instructions: "PR 修改构建脚本、打包配置、GitHub Actions 工作流、Dockerfile 或依赖版本时添加。"
+    - label: "refactor"
+      instructions: "PR 主要是代码重构、结构整理或性能优化且不改变外部行为时添加。"
+    - label: "docs"
+      instructions: "PR 主要更新 README、文档、AGENTS.md/CLAUDE.md 或注释时添加。"
+    - label: "chore"
+      instructions: "PR 是杂项维护、工具配置（如 .coderabbit.yaml）、或纯测试调整时添加。"
+    - label: "reviewed"
+      instructions: "完成本次 PR 审查且未发现高优先级 Bug、安全漏洞或必须修改的阻塞问题时添加。"
+    - label: "needs-changes"
+      instructions: "审查发现真实 Bug、安全隐患、并发/资源泄漏或建议合并前先修复的问题时添加。"
+    - label: "server"
+      instructions: "PR 修改了 `apps/server/**` 下的服务端、CLI 或 daemon 代码时添加。"
+    - label: "web"
+      instructions: "PR 修改了 `apps/web/**` 下的前端页面或组件代码时添加。"
+    - label: "desktop"
+      instructions: "PR 修改了 `apps/desktop/**` 下的桌面壳代码或打包脚本时添加。"
+    - label: "packages"
+      instructions: "PR 修改了 `packages/**` 下的共享包代码时添加。"
+
+  mutually_exclusive_groups:
+    type:
+      - "feature"
+      - "fix"
+      - "build"
+      - "refactor"
+      - "docs"
+      - "chore"
+    review_status:
+      - "reviewed"
+      - "needs-changes"
 
   auto_review:
     enabled: true
