@@ -10,6 +10,7 @@ import { Check, Copy, FileText, ImageOff } from 'lucide-react';
 import { Highlight, Prism, themes } from 'prism-react-renderer';
 import { formatLineRange, isImageFilePath, localFileLink, parseFileLink } from './file-preview-link';
 import { isPdfFilePath, paperTitleMatches, type PaperCandidateItem } from './paper-reading/paper-utils';
+import './paper-reading/paper-citation.css';
 import { useDockStore } from './store';
 import { HoverTooltip } from './HoverTooltip';
 import { useResolvedTheme } from './theme';
