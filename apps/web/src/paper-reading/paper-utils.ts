@@ -359,7 +359,7 @@ export function isPdfFilePath(path: string | undefined): boolean {
   return Boolean(path && /\.pdf$/i.test(path.trim()));
 }
 
-const LEGACY_CITATION_RULE_RE = /\n*[（(]?引用规范[：:][^\n]*[）)]?\s*$/;
+const LEGACY_CITATION_RULE_RE = /(?:^|\n)[（(]?引用规范[：:]\s*禁止在句子中间[^\n]*[）)]?\s*$/;
 
 /** 剥离旧消息末尾内联的固定「引用规范：…」提示词，以便统一折叠展示在 Injected 区块里。 */
 export function stripLegacyPaperCitationRule(text: string): { text: string; citationRule?: string } {

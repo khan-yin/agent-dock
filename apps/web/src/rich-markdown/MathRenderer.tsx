@@ -62,8 +62,9 @@ export const MathRenderer = memo(function MathRenderer({
         ta.style.opacity = '0';
         document.body.appendChild(ta);
         ta.select();
-        document.execCommand('copy');
+        const copiedOk = document.execCommand('copy');
         document.body.removeChild(ta);
+        if (!copiedOk) return;
       } catch {
         return;
       }
