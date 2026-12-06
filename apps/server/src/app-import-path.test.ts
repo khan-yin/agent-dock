@@ -96,3 +96,47 @@ describe.each(['posix', 'win32'] as const)('session import on %s daemon', platfo
     }
   });
 });
+
+describe('session sync-external local agent cwd expansion', () => {
+  it('expands home-relative configured agent cwd for local sync without altering SSH sync', async () => {
+    const actualPath = await vi.importActual<typeof import('node:path')>('node:path');
+    const home = await mkdtemp(join(tmpdir(), 'agent-dock-sync-path-'));
+    vi.mocked(isAbsolute).mockImplementation(actualPath.isAbsolute);
+    vi.mocked(resolve).mockImplementation(actualPath.resolve);
+    vi.mocked(homedir).mockReturnValue(home);
+    const syncImportedSession = vi.fn(async (id: string, load: (agent: any, session: any) => Promise<any>) => {
+      const localAgent = { id: 'codex', name: 'Codex', command: 'codex', args: [], env: {}, cwd: '~/code' };
+      const session = id === 'ses_ssh'
+        ? { id, cwd: '/remote/repo', sourceId: 'ext-ssh', sshHost: 'remote' }
+        : { id, cwd: actualPath.resolve(home, 'code'), sourceId: 'ext-local' };
+      return load(localAgent, session);
+    });
+    let app: Awaited<ReturnType<typeof buildApp>> | undefined;
+    try {
+      app = await buildApp({ syncImportedSession } as any);
+
+      vi.clearAllMocks();
+      const localResp = await app.inject({ method: 'POST', url: '/api/sessions/ses_local/sync-external' });
+      expect(localResp.statusCode).toBe(200);
+      expect(loadExternalSessionTranscript).toHaveBeenCalledWith(
+        expect.objectContaining({ cwd: actualPath.resolve(home, 'code') }),
+        'ext-local',
+        actualPath.resolve(home, 'code'),
+        expect.anything()
+      );
+
+      vi.clearAllMocks();
+      const sshResp = await app.inject({ method: 'POST', url: '/api/sessions/ses_ssh/sync-external' });
+      expect(sshResp.statusCode).toBe(200);
+      expect(loadExternalSessionTranscript).toHaveBeenCalledWith(
+        expect.objectContaining({ command: 'ssh' }),
+        'ext-ssh',
+        '/remote/repo',
+        expect.anything()
+      );
+    } finally {
+      await app?.close();
+      await rm(home, { recursive: true, force: true });
+    }
+  });
+});

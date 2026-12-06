@@ -120,6 +120,10 @@ function remoteAgentFor(agent: AgentConfig, host: string, cwd?: string): AgentCo
   return wrapAgentForSsh(agent, host, cwd, { localCwd: process.cwd() });
 }
 
+function localAgentFor(agent: AgentConfig): AgentConfig {
+  return agent.cwd?.trim() ? { ...agent, cwd: expandHomePath(agent.cwd) } : agent;
+}
+
 const sshProbeCache = new Map<string, { at: number; value: Awaited<ReturnType<typeof probeSshHost>> }>();
 
 export interface BuildAppOptions {
@@ -706,9 +710,7 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
       if (!cwd || !(sshHost ? posix.isAbsolute(cwd) : isAbsolute(cwd))) {
         throw new RuntimeError('INVALID_IMPORT', '导入需要绝对路径的工作目录', 400);
       }
-      const agent = sshHost
-        ? remoteAgentFor(configuredAgent, sshHost, cwd)
-        : { ...configuredAgent, ...(configuredAgent.cwd?.trim() ? { cwd: expandHomePath(configuredAgent.cwd) } : {}) };
+      const agent = sshHost ? remoteAgentFor(configuredAgent, sshHost, cwd) : localAgentFor(configuredAgent);
       const mode = request.body.mode === 'session' ? 'session' : 'full';
       let importTurns: Awaited<ReturnType<typeof loadExternalSessionTranscript>>['turns'] | undefined;
       if (mode === 'full') {
@@ -947,7 +949,7 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
     try {
       // 上一次读历史的临时连接释放 writer 锁约需 1 秒：连点两次时短暂退避重试，而不是报「外部占用」。
       const load = async (agent: AgentConfig, session: Session) => {
-        const effective = session.sshHost ? remoteAgentFor(agent, session.sshHost, session.cwd) : agent;
+        const effective = session.sshHost ? remoteAgentFor(agent, session.sshHost, session.cwd) : localAgentFor(agent);
         for (let attempt = 1; ; attempt++) {
           try { return await loadExternalSessionTranscript(effective, session.sourceId!, session.cwd, { timeoutMs: 60_000 }); }
           catch (error) {
