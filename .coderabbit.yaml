@@ -4,7 +4,9 @@ tone_instructions: "保持简洁直接，优先指出真实 Bug、安全隐患�
 
 reviews:
   profile: "chill"
-  request_changes_workflow: false
+  request_changes_workflow: true
+  auto_approvals:
+    enabled: true
   high_level_summary: true
   review_status: true
   commit_status: true
@@ -13,6 +15,8 @@ reviews:
   sequence_diagrams: true
   estimate_code_review_effort: true
   poem: false
+  suggested_labels: true
+  auto_apply_labels: true
 
   auto_review:
     enabled: true
