@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { homedir, tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 import { createRepositories } from '@agent-dock/agent-dock-storage';
 import { ASSISTANT_REPLY_ORIGIN, now, type RepositoryBundle } from '@agent-dock/agent-dock-shared';
 import {
@@ -292,6 +292,35 @@ describe('AssistantService', () => {
 
     await service.clearMainSession();
     expect(await service.getCompanion()).toBeUndefined();
+  });
+
+  it('expands home-relative cwd in createMainSession and omits blank cwd', async () => {
+    const { repos, service, runtime } = harness();
+    await service.initialize();
+    let seq = 0;
+    runtime.start.mockImplementation(async (input: { agentId: string; cwd?: string; source?: string }) => {
+      const session = {
+        id: `ses_home_${++seq}`,
+        agentId: input.agentId,
+        state: 'idle' as const,
+        cwd: input.cwd ?? '/default',
+        runId: `run_${seq}`,
+        source: input.source,
+        createdAt: now(),
+        updatedAt: now()
+      };
+      await repos.sessions.save(session);
+      return session;
+    });
+
+    await service.createMainSession({ agentId: 'claude', cwd: '~/code' });
+    expect(runtime.start).toHaveBeenLastCalledWith(expect.objectContaining({ cwd: resolve(homedir(), 'code') }));
+
+    await service.createMainSession({ agentId: 'claude', cwd: '~' });
+    expect(runtime.start).toHaveBeenLastCalledWith(expect.objectContaining({ cwd: homedir() }));
+
+    await service.createMainSession({ agentId: 'claude', cwd: '   ' });
+    expect(runtime.start.mock.calls.at(-1)?.[0]).not.toHaveProperty('cwd');
   });
 
   it('falls back to the default name for a main session that was never named', async () => {

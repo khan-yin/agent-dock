@@ -38,6 +38,7 @@ import { registerSelfUpdateRoutes, type SelfUpdateService } from './self-update.
 import { registerScheduleRoutes } from './schedules/routes.js';
 import type { ScheduleService } from './schedules/service.js';
 import { registerAssistantRoutes } from './assistant/routes.js';
+import { expandHomePath } from './assistant/cwd.js';
 import type { AssistantService } from './assistant/service.js';
 import { isSourceIngressRequest } from './sources-router/constants.js';
 import { registerSourceRouterRoutes } from './sources-router/routes.js';
@@ -697,8 +698,10 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
       if (!agentId || !externalSessionId) throw new RuntimeError('INVALID_IMPORT', 'agentId 与 externalSessionId 必填', 400);
       const configuredAgent = (await runtime.listAgents()).find(item => item.id === agentId);
       if (!configuredAgent) throw new RuntimeError('AGENT_NOT_FOUND', `Unknown agent: ${agentId}`, 404);
-      const cwd = request.body.cwd?.trim() || configuredAgent.cwd;
       const sshHost = request.body.sshHost?.trim() || undefined;
+      const requestedCwd = request.body.cwd?.trim() || configuredAgent.cwd;
+      // Only a local import can expand `~` against this daemon's home directory.
+      const cwd = requestedCwd && !sshHost ? expandHomePath(requestedCwd) : requestedCwd;
       // SSH commands run in a POSIX shell; local paths follow the daemon's OS.
       if (!cwd || !(sshHost ? posix.isAbsolute(cwd) : isAbsolute(cwd))) {
         throw new RuntimeError('INVALID_IMPORT', '导入需要绝对路径的工作目录', 400);
