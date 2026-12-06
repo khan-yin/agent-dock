@@ -2,7 +2,7 @@ import Fastify from 'fastify';
 import cors from '@fastify/cors';
 import { readFile, mkdir, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { Readable } from 'node:stream';
-import { extname, isAbsolute, join, resolve, sep } from 'node:path';
+import { extname, isAbsolute, join, posix, resolve, sep } from 'node:path';
 import { homedir } from 'node:os';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { monitorEventLoopDelay } from 'node:perf_hooks';
@@ -698,10 +698,11 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
       const configuredAgent = (await runtime.listAgents()).find(item => item.id === agentId);
       if (!configuredAgent) throw new RuntimeError('AGENT_NOT_FOUND', `Unknown agent: ${agentId}`, 404);
       const cwd = request.body.cwd?.trim() || configuredAgent.cwd;
-      if (!cwd || (!isAbsolute(cwd) && !/^[a-zA-Z]:[\\/]/.test(cwd) && !cwd.startsWith('/'))) {
+      const sshHost = request.body.sshHost?.trim() || undefined;
+      // SSH commands run in a POSIX shell; local paths follow the daemon's OS.
+      if (!cwd || !(sshHost ? posix.isAbsolute(cwd) : isAbsolute(cwd))) {
         throw new RuntimeError('INVALID_IMPORT', '导入需要绝对路径的工作目录', 400);
       }
-      const sshHost = request.body.sshHost?.trim() || undefined;
       const agent = sshHost ? remoteAgentFor(configuredAgent, sshHost, cwd) : configuredAgent;
       const mode = request.body.mode === 'session' ? 'session' : 'full';
       let importTurns: Awaited<ReturnType<typeof loadExternalSessionTranscript>>['turns'] | undefined;
