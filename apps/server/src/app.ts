@@ -706,7 +706,9 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
       if (!cwd || !(sshHost ? posix.isAbsolute(cwd) : isAbsolute(cwd))) {
         throw new RuntimeError('INVALID_IMPORT', '导入需要绝对路径的工作目录', 400);
       }
-      const agent = sshHost ? remoteAgentFor(configuredAgent, sshHost, cwd) : configuredAgent;
+      const agent = sshHost
+        ? remoteAgentFor(configuredAgent, sshHost, cwd)
+        : { ...configuredAgent, ...(configuredAgent.cwd?.trim() ? { cwd: expandHomePath(configuredAgent.cwd) } : {}) };
       const mode = request.body.mode === 'session' ? 'session' : 'full';
       let importTurns: Awaited<ReturnType<typeof loadExternalSessionTranscript>>['turns'] | undefined;
       if (mode === 'full') {

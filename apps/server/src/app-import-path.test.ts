@@ -73,7 +73,16 @@ describe.each(['posix', 'win32'] as const)('session import on %s daemon', platfo
       agent.cwd = '~/code';
       const homeFallback = await app.inject({ method: 'POST', url: '/api/sessions/import', payload: { agentId: 'codex', externalSessionId: 'ext-1', mode } });
       expect(homeFallback.statusCode).toBe(200);
-      expect(start).toHaveBeenCalledWith(expect.objectContaining({ cwd: platformPath.resolve(platformHome, 'code') }));
+      const expandedHomeCode = platformPath.resolve(platformHome, 'code');
+      expect(start).toHaveBeenCalledWith(expect.objectContaining({ cwd: expandedHomeCode }));
+      if (mode === 'full') {
+        expect(loadExternalSessionTranscript).toHaveBeenCalledWith(
+          expect.objectContaining({ cwd: expandedHomeCode }),
+          'ext-1',
+          expandedHomeCode,
+          expect.anything()
+        );
+      }
 
       vi.clearAllMocks();
       agent.cwd = 'D:\\code';
