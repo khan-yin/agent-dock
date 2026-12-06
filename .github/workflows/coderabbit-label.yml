@@ -1,4 +1,4 @@
-name: CodeRabbit Reviewed Label
+name: CodeRabbit Review Labels
 
 on:
   pull_request_review:
@@ -15,9 +15,30 @@ jobs:
       - uses: actions/github-script@v7
         with:
           script: |
-            await github.rest.issues.addLabels({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              issue_number: context.payload.pull_request.number,
-              labels: ['coderabbit-reviewed'],
-            });
+            const { owner, repo } = context.repo;
+            const issue_number = context.payload.pull_request.number;
+            const state = context.payload.review.state;
+
+            if (state === 'approved') {
+              await github.rest.issues.addLabels({
+                owner,
+                repo,
+                issue_number,
+                labels: ['coderabbit-reviewed', 'coderabbit-approved'],
+              });
+            } else {
+              await github.rest.issues.addLabels({
+                owner,
+                repo,
+                issue_number,
+                labels: ['coderabbit-reviewed'],
+              });
+              if (state === 'changes_requested') {
+                await github.rest.issues.removeLabel({
+                  owner,
+                  repo,
+                  issue_number,
+                  name: 'coderabbit-approved',
+                }).catch(() => {});
+              }
+            }
