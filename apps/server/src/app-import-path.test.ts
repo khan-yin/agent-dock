@@ -1,8 +1,14 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { isAbsolute, posix, win32 } from 'node:path';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { homedir, tmpdir } from 'node:os';
+import { isAbsolute, join, posix, win32 } from 'node:path';
 import { loadExternalSessionTranscript } from '@agent-dock/agent-dock-acp-client';
 import { buildApp } from './app.js';
 
+vi.mock('node:os', async importOriginal => ({
+  ...await importOriginal<typeof import('node:os')>(),
+  homedir: vi.fn(),
+}));
 vi.mock('node:path', async importOriginal => ({
   ...await importOriginal<typeof import('node:path')>(),
   isAbsolute: vi.fn(),
@@ -23,8 +29,11 @@ describe.each(['posix', 'win32'] as const)('session import on %s daemon', platfo
     vi.mocked(isAbsolute).mockImplementation((platform === 'win32' ? win32 : posix).isAbsolute);
     const start = vi.fn(async (input: unknown) => ({ id: 'imported', input }));
     const agent = { id: 'codex', name: 'Codex', command: 'codex', args: [], env: {}, cwd: '/repo' };
-    const app = await buildApp({ listAgents: async () => [agent], start } as any);
+    const home = await mkdtemp(join(tmpdir(), 'agent-dock-import-path-'));
+    vi.mocked(homedir).mockReturnValue(home);
+    let app: Awaited<ReturnType<typeof buildApp>> | undefined;
     try {
+      app = await buildApp({ listAgents: async () => [agent], start } as any);
       for (const sshHost of [undefined, '   ', ' remote ']) {
         for (const cwd of ['/repo', 'D:\\code', 'd:/code', '\\\\server\\share\\repo', 'D:code', 'relative/path', '~/code']) {
           vi.clearAllMocks();
@@ -42,7 +51,8 @@ describe.each(['posix', 'win32'] as const)('session import on %s daemon', platfo
       const response = await app.inject({ method: 'POST', url: '/api/sessions/import', payload: { agentId: 'codex', externalSessionId: 'ext-1', mode } });
       expect(response.statusCode).toBe(platform === 'win32' ? 200 : 400);
     } finally {
-      await app.close();
+      await app?.close();
+      await rm(home, { recursive: true, force: true });
     }
   });
 });
