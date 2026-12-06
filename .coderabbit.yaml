@@ -18,29 +18,6 @@ reviews:
   suggested_labels: true
   auto_apply_labels: true
 
-  labeling_instructions:
-    - label: "feature"
-      instructions: "PR 引入新功能、新命令、新接口或显著能力增强时添加。"
-    - label: "fix"
-      instructions: "PR 修复 Bug、回归问题、边界异常或安全漏洞时添加。"
-    - label: "build"
-      instructions: "PR 修改构建脚本、打包配置、GitHub Actions 工作流或依赖版本时添加。"
-    - label: "refactor"
-      instructions: "PR 主要是代码重构或性能优化且不改变外部行为时添加。"
-    - label: "docs"
-      instructions: "PR 主要更新文档、README 或注释时添加。"
-    - label: "chore"
-      instructions: "PR 是杂项维护、工具配置或测试调整时添加。"
-
-  mutually_exclusive_groups:
-    type:
-      - "feature"
-      - "fix"
-      - "build"
-      - "refactor"
-      - "docs"
-      - "chore"
-
   auto_review:
     enabled: true
     drafts: false
