@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { copyFile, mkdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { RuntimeError } from '@agent-dock/agent-dock-shared';
@@ -33,6 +33,7 @@ interface PaperIndexEntry {
   pageCount?: number;
   lastPath: string;
   lastSessionId?: string;
+  grantedSessionIds?: string[];
   pinnedPath?: string;
   annotationCount: number;
   lastPage: number;
@@ -127,6 +128,40 @@ function normalizePageNumber(raw: unknown, fallback = 1): number {
   return n;
 }
 
+/**
+ * 文献 JSON 是提交结果。索引只是派生目录：替换失败时重建一次，
+ * 重建仍失败也不要把已经写好的批注报成可重试的创建失败（重试会再追加一条）。
+ */
+export async function commitRecordThenIndex(
+  writeRecord: () => Promise<void>,
+  updateIndex: () => Promise<void>,
+  rebuildIndex: () => Promise<void>
+): Promise<'indexed' | 'rebuilt' | 'record-only'> {
+  await writeRecord();
+  try {
+    await updateIndex();
+    return 'indexed';
+  } catch {
+    try {
+      await rebuildIndex();
+      return 'rebuilt';
+    } catch {
+      return 'record-only';
+    }
+  }
+}
+
+/** 会话分享链接能否读取这篇文献。旧记录没有授权列表时，仍认 lastSessionId。 */
+export function sessionMayReadPaper(
+  record: { lastSessionId?: string; grantedSessionIds?: string[] },
+  sessionId: string
+): boolean {
+  if (record.grantedSessionIds && record.grantedSessionIds.length > 0) {
+    return record.grantedSessionIds.includes(sessionId);
+  }
+  return record.lastSessionId === sessionId;
+}
+
 async function writeJsonAtomic(filePath: string, data: unknown): Promise<void> {
   await mkdir(dirname(filePath), { recursive: true });
   const tmpPath = `${filePath}.tmp-${process.pid}-${randomUUID().slice(0, 8)}`;
@@ -176,6 +211,77 @@ export class PaperReadingStore {
     return join(this.filesDir, `${paperId}.pdf`);
   }
 
+  private paperIdForBytes(bytes: Buffer): string {
+    return createHash('sha256').update(bytes).digest('hex').slice(0, 24);
+  }
+
+  private toIndexEntry(record: PaperDocumentRecord): PaperIndexEntry {
+    return {
+      paperId: record.paperId,
+      title: record.title,
+      fileName: record.fileName,
+      size: record.size,
+      ...(record.pageCount !== undefined ? { pageCount: record.pageCount } : {}),
+      lastPath: record.lastPath,
+      ...(record.lastSessionId ? { lastSessionId: record.lastSessionId } : {}),
+      ...(record.grantedSessionIds?.length ? { grantedSessionIds: record.grantedSessionIds } : {}),
+      ...(record.pinnedPath ? { pinnedPath: record.pinnedPath } : {}),
+      annotationCount: record.annotations.length,
+      lastPage: record.readingState.lastPage,
+      updatedAt: record.updatedAt
+    };
+  }
+
+  private async commitRecord(record: PaperDocumentRecord): Promise<void> {
+    await commitRecordThenIndex(
+      () => writeJsonAtomic(this.paperFilePath(record.paperId), record),
+      () => this.upsertIndexEntry(record),
+      () => this.rebuildIndex()
+    );
+  }
+
+  /** 用已落盘的文献记录重建索引。索引损坏或替换失败后，列表可以据此恢复。 */
+  async rebuildIndex(): Promise<void> {
+    await this.withLock('__index__', async () => {
+      const papers: Record<string, PaperIndexEntry> = {};
+      const byPath: Record<string, string> = {};
+      let names: string[] = [];
+      try {
+        names = await readdir(this.papersDir);
+      } catch {
+        names = [];
+      }
+      for (const name of names) {
+        if (!name.endsWith('.json') || name.includes('.tmp-')) continue;
+        const record = await this.getPaper(name.slice(0, -'.json'.length));
+        if (!record) continue;
+        papers[record.paperId] = this.toIndexEntry(record);
+        byPath[normalizePathKey(record.lastPath)] = record.paperId;
+        for (const sourcePath of Object.values(record.sessionPaths ?? {})) {
+          if (sourcePath) byPath[normalizePathKey(sourcePath)] = record.paperId;
+        }
+        if (record.pinnedPath) byPath[normalizePathKey(record.pinnedPath)] = record.paperId;
+      }
+      await writeJsonAtomic(this.indexPath, { version: 1, byPath, papers });
+    });
+  }
+
+  private async writePinnedCopy(paperId: string, bytes: Buffer): Promise<string> {
+    const targetPinned = this.pinnedPdfPath(paperId);
+    await mkdir(this.filesDir, { recursive: true });
+    let matches = false;
+    if (existsSync(targetPinned)) {
+      const pinStat = await stat(targetPinned);
+      matches = pinStat.size === bytes.length;
+    }
+    if (!matches) {
+      const tmpPdf = `${targetPinned}.tmp-${process.pid}-${randomUUID().slice(0, 8)}`;
+      await writeFile(tmpPdf, bytes);
+      await rename(tmpPdf, targetPinned);
+    }
+    return targetPinned;
+  }
+
   private async readIndex(): Promise<PaperIndexFile> {
     try {
       const raw = await readFile(this.indexPath, 'utf8');
@@ -194,22 +300,13 @@ export class PaperReadingStore {
     await this.withLock('__index__', async () => {
       const index = await this.readIndex();
       index.byPath[normalizePathKey(record.lastPath)] = record.paperId;
+      for (const sourcePath of Object.values(record.sessionPaths ?? {})) {
+        if (sourcePath) index.byPath[normalizePathKey(sourcePath)] = record.paperId;
+      }
       if (record.pinnedPath) {
         index.byPath[normalizePathKey(record.pinnedPath)] = record.paperId;
       }
-      index.papers[record.paperId] = {
-        paperId: record.paperId,
-        title: record.title,
-        fileName: record.fileName,
-        size: record.size,
-        ...(record.pageCount !== undefined ? { pageCount: record.pageCount } : {}),
-        lastPath: record.lastPath,
-        ...(record.lastSessionId ? { lastSessionId: record.lastSessionId } : {}),
-        ...(record.pinnedPath ? { pinnedPath: record.pinnedPath } : {}),
-        annotationCount: record.annotations.length,
-        lastPage: record.readingState.lastPage,
-        updatedAt: record.updatedAt
-      };
+      index.papers[record.paperId] = this.toIndexEntry(record);
       await writeJsonAtomic(this.indexPath, index);
     });
   }
@@ -227,7 +324,7 @@ export class PaperReadingStore {
   async listRecentEntries(limit = 30, sessionId?: string): Promise<PaperIndexEntry[]> {
     const index = await this.readIndex();
     const entries = Object.values(index.papers).filter(entry =>
-      !sessionId || entry.lastSessionId === sessionId
+      !sessionId || sessionMayReadPaper(entry, sessionId)
     );
     entries.sort((left, right) => right.updatedAt.localeCompare(left.updatedAt));
     return entries.slice(0, Math.max(1, limit));
@@ -278,7 +375,7 @@ export class PaperReadingStore {
     if (!header.includes('%PDF-')) {
       throw new RuntimeError('INVALID_PDF', '文件不是有效的 PDF 文档', 400);
     }
-    const paperId = createHash('sha256').update(bytes).digest('hex').slice(0, 24);
+    const paperId = this.paperIdForBytes(bytes);
     const diskFileName = basename(input.filePath);
     const preferredFileName = input.fileName?.trim() || diskFileName;
     const rawRequestedTitle = input.title?.trim();
@@ -288,19 +385,18 @@ export class PaperReadingStore {
 
     return this.withLock(paperId, async () => {
       const now = new Date().toISOString();
-      let pinnedPath: string | undefined;
-      const targetPinned = this.pinnedPdfPath(paperId);
-      if (input.pinCopy || existsSync(targetPinned)) {
-        if (!existsSync(targetPinned)) {
-          await mkdir(this.filesDir, { recursive: true });
-          const tmpPdf = `${targetPinned}.tmp-${process.pid}-${randomUUID().slice(0, 8)}`;
-          await copyFile(input.filePath, tmpPdf);
-          await rename(tmpPdf, targetPinned);
-        }
-        pinnedPath = targetPinned;
-      }
-
+      // 固定第一次读到并已哈希的字节。等锁期间源路径若被替换，不能再 copyFile 读到另一份内容。
+      const pinnedPath = await this.writePinnedCopy(paperId, bytes);
       const existing = await this.getPaper(paperId);
+      const sessionPaths = { ...(existing?.sessionPaths ?? {}) };
+      if (input.sessionId) sessionPaths[input.sessionId] = input.filePath;
+      const grantedSessionIds = [...new Set([
+        ...(existing?.grantedSessionIds ?? []),
+        ...(existing?.lastSessionId ? [existing.lastSessionId] : []),
+        ...(input.sessionId ? [input.sessionId] : [])
+      ])];
+      // 已登记且仍存在的路径继续留给原会话；新工作区只追加自己的路径。
+      const lastPath = existing?.lastPath && existsSync(existing.lastPath) ? existing.lastPath : input.filePath;
       let next: PaperDocumentRecord;
       if (existing) {
         const existingHasGeneratedTitle = isGeneratedUploadFilename(existing.fileName)
@@ -314,10 +410,12 @@ export class PaperReadingStore {
           ...existing,
           title: shouldUpgradeTitle ? requestedTitle! : existing.title,
           fileName: nextFileName,
-          size: info.size,
-          lastPath: input.filePath,
+          size: bytes.length,
+          lastPath,
           ...(input.sessionId ? { lastSessionId: input.sessionId } : {}),
-          ...(pinnedPath ? { pinnedPath } : {}),
+          ...(grantedSessionIds.length ? { grantedSessionIds } : {}),
+          ...(Object.keys(sessionPaths).length ? { sessionPaths } : {}),
+          pinnedPath,
           updatedAt: now
         };
       } else {
@@ -326,10 +424,12 @@ export class PaperReadingStore {
           paperId,
           title: initialTitle,
           fileName: preferredFileName,
-          size: info.size,
-          lastPath: input.filePath,
+          size: bytes.length,
+          lastPath,
           ...(input.sessionId ? { lastSessionId: input.sessionId } : {}),
-          ...(pinnedPath ? { pinnedPath } : {}),
+          ...(grantedSessionIds.length ? { grantedSessionIds } : {}),
+          ...(Object.keys(sessionPaths).length ? { sessionPaths } : {}),
+          pinnedPath,
           readingState: {
             lastPage: 1,
             updatedAt: now
@@ -340,20 +440,33 @@ export class PaperReadingStore {
         };
       }
 
-      await writeJsonAtomic(this.paperFilePath(paperId), next);
-      await this.upsertIndexEntry(next);
+      await this.commitRecord(next);
       return next;
     });
   }
 
-  async resolveReadablePdfPath(paperId: string): Promise<{ path: string; record: PaperDocumentRecord } | undefined> {
+  async resolveReadablePdfPath(paperId: string, sessionId?: string): Promise<{ path: string; record: PaperDocumentRecord } | undefined> {
     const record = await this.getPaper(paperId);
     if (!record) return undefined;
-    if (record.pinnedPath && existsSync(record.pinnedPath)) {
-      return { path: record.pinnedPath, record };
+    const pinned = record.pinnedPath && existsSync(record.pinnedPath) ? record.pinnedPath : undefined;
+    if (pinned) {
+      const info = await stat(pinned);
+      if (info.size !== record.size) {
+        throw new RuntimeError('PAPER_CONTENT_CHANGED', 'PDF 内容已变化，请按路径重新打开以获取新的文献标识', 409);
+      }
+      return { path: pinned, record };
     }
-    if (record.lastPath && existsSync(record.lastPath)) {
-      return { path: record.lastPath, record };
+    const candidates = [
+      ...(sessionId && record.sessionPaths?.[sessionId] ? [record.sessionPaths[sessionId]] : []),
+      ...(record.lastPath ? [record.lastPath] : [])
+    ];
+    const seen = new Set<string>();
+    for (const candidate of candidates) {
+      if (!candidate || seen.has(candidate) || !existsSync(candidate)) continue;
+      seen.add(candidate);
+      const bytes = await readFile(candidate);
+      if (this.paperIdForBytes(bytes) === paperId) return { path: candidate, record };
+      throw new RuntimeError('PAPER_CONTENT_CHANGED', 'PDF 内容已变化，请按路径重新打开以获取新的文献标识', 409);
     }
     return undefined;
   }
@@ -385,8 +498,7 @@ export class PaperReadingStore {
         },
         updatedAt: now
       };
-      await writeJsonAtomic(this.paperFilePath(paperId), next);
-      await this.upsertIndexEntry(next);
+      await this.commitRecord(next);
       return next;
     });
   }
@@ -424,8 +536,7 @@ export class PaperReadingStore {
         annotations: [...existing.annotations, annotation],
         updatedAt: now
       };
-      await writeJsonAtomic(this.paperFilePath(paperId), next);
-      await this.upsertIndexEntry(next);
+      await this.commitRecord(next);
       return { annotation, paper: next };
     });
   }
@@ -458,8 +569,7 @@ export class PaperReadingStore {
         annotations,
         updatedAt: now
       };
-      await writeJsonAtomic(this.paperFilePath(paperId), next);
-      await this.upsertIndexEntry(next);
+      await this.commitRecord(next);
       return { annotation: updated, paper: next };
     });
   }
@@ -477,8 +587,7 @@ export class PaperReadingStore {
         annotations: filtered,
         updatedAt: now
       };
-      await writeJsonAtomic(this.paperFilePath(paperId), next);
-      await this.upsertIndexEntry(next);
+      await this.commitRecord(next);
       return { deleted: true, paper: next };
     });
   }

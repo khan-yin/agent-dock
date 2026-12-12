@@ -48,6 +48,10 @@ export interface PaperDocumentRecord {
   pageCount?: number;
   lastPath: string;
   lastSessionId?: string;
+  /** 打开过这篇文献、因而可以按 paperId 读取它的会话。 */
+  grantedSessionIds?: string[];
+  /** 各会话自己登记的源路径。后打开的工作区不能覆盖先打开会话仍可读的路径。 */
+  sessionPaths?: Record<string, string>;
   pinnedPath?: string;
   readingState: PaperReadingState;
   annotations: PaperAnnotation[];

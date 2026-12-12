@@ -553,6 +553,46 @@ describe('HTTP API boundary', () => {
     expect(runtime.countEvents).toHaveBeenCalledOnce();
   });
 
+  it('redacts host paths from sent prompts for session-share viewers without dropping the rest of the internal prompt', async () => {
+    const secret = 'share-prompt-redact-secret-0123456789';
+    const sentPrompt = '[文件] D:\\papers\\secret.pdf\n[AgentDock 阅读模式引用规范] 段落末尾引用\n\nhello';
+    const task = { id: 't1', sessionId: 'ses_share', prompt: 'hello', sentPrompt, status: 'completed', createdAt: '', updatedAt: '' };
+    const events = [
+      { id: 'e1', sessionId: 'ses_share', sequence: 1, type: 'task', timestamp: '', data: { task } },
+      { id: 'e2', sessionId: 'ses_share', sequence: 2, type: 'text', timestamp: '', data: { text: 'hello', role: 'user', detail: sentPrompt } }
+    ];
+    const runtime: any = {
+      getSession: vi.fn(async (id: string) => id === 'ses_share' ? { id } : undefined),
+      getTasks: vi.fn(async () => [task]),
+      getRecentEvents: vi.fn(async () => events),
+      countEvents: vi.fn(async () => events.length),
+      getEventPage: vi.fn(async () => events),
+      maxEventSequence: vi.fn(async () => 2)
+    };
+    const app = await buildApp(runtime, { webAuth: { enabled: true, secret } });
+    apps.push(app);
+    const { issueMasterToken, issueSessionToken } = await import('./web-access.js');
+    const sessionToken = issueSessionToken('ses_share', secret);
+    const masterToken = issueMasterToken(secret);
+
+    const shareTasks = await app.inject({ method: 'GET', url: `/api/sessions/ses_share/tasks?t=${sessionToken}` });
+    expect(shareTasks.statusCode).toBe(200);
+    expect(shareTasks.json()[0].prompt).toBe('hello');
+    expect(shareTasks.json()[0].sentPrompt).not.toContain('secret.pdf');
+    expect(shareTasks.json()[0].sentPrompt).toContain('段落末尾引用');
+    expect(shareTasks.json()[0].sentPrompt).toContain('hello');
+
+    const masterTasks = await app.inject({ method: 'GET', url: `/api/sessions/ses_share/tasks?t=${masterToken}` });
+    expect(masterTasks.json()[0].sentPrompt).toContain('secret.pdf');
+
+    const shareEvents = await app.inject({ method: 'GET', url: `/api/sessions/ses_share/events?t=${sessionToken}` });
+    expect(shareEvents.statusCode).toBe(200);
+    const serialized = JSON.stringify(shareEvents.json());
+    expect(serialized).not.toContain('secret.pdf');
+    expect(serialized).toContain('段落末尾引用');
+    expect(serialized).toContain('hello');
+  });
+
   it('tells the caller when the record event page is a truncation', async () => {
     const runtime: any = {
       getSession: vi.fn(async () => ({ id: 's1', agentId: 'mock' })),

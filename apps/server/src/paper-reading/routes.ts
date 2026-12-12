@@ -13,7 +13,7 @@ import {
   resolveExistingInside,
   WorkspacePathError
 } from '../fs-paths.js';
-import { PaperReadingStore } from './store.js';
+import { PaperReadingStore, sessionMayReadPaper } from './store.js';
 import { exportAnnotatedPdf } from './pdf-export.js';
 import { openSseStream } from '../sse-stream.js';
 import type { LlmEndpointService } from '../llm/service.js';
@@ -50,7 +50,7 @@ export async function expandPaperReadingAgentPrompt(
   const paperId = match[1]!;
   const resolved = await store.resolveReadablePdfPath(paperId).catch(() => undefined);
   if (!resolved) return undefined;
-  if (role === 'session' && resolved.record.lastSessionId !== sessionId) return undefined;
+  if (role === 'session' && !sessionMayReadPaper(resolved.record, sessionId)) return undefined;
   if (isSensitivePath(resolved.path)) return undefined;
   const citationRule = `[AgentDock 阅读模式引用规范] 禁止在句子中间或括号内穿插页码引用；请先把每一段完整说完，仅在关键段落末尾附最多 1 个定位标记（格式：第 N 页「引用该处的完整原文句子」；若同时引用多篇文档，请在页码前加书名号如《${resolved.record.title}》第 N 页「完整原文句子」），非关键段不引用，整条回答不超过 3–5 处。`;
   return `[文件] ${resolved.path}\n${citationRule}\n\n${prompt}`;
@@ -345,7 +345,7 @@ export async function registerPaperReadingRoutes(
     if (body.paperId && !body.path) {
       const resolved = await store.resolveReadablePdfPath(body.paperId);
       if (!resolved) throw new RuntimeError('PAPER_NOT_FOUND', '未找到对应文献或其 PDF 文件已被移走', 404);
-      if (role === 'session' && resolved.record.lastSessionId !== session.id) {
+      if (role === 'session' && !sessionMayReadPaper(resolved.record, session.id)) {
         throw new RuntimeError('FORBIDDEN', '会话分享链接只能打开本会话的文献', 403);
       }
       return {
@@ -370,7 +370,7 @@ export async function registerPaperReadingRoutes(
       // 如果原始上传路径已过期但 paperId 已有持久化副本，自动兜底到 pinned 副本。
       if (body.paperId) {
         const fallback = await store.resolveReadablePdfPath(body.paperId);
-        if (fallback && (role === 'master' || fallback.record.lastSessionId === session.id)) {
+        if (fallback && (role === 'master' || sessionMayReadPaper(fallback.record, session.id))) {
           return {
             paper: fallback.record,
             fileUrl: fileUrlFor(session.id, fallback.record.paperId)
@@ -405,7 +405,7 @@ export async function registerPaperReadingRoutes(
     const role = getRole(request);
     const paper = await store.getPaper(request.params.paperId);
     if (!paper) throw new RuntimeError('PAPER_NOT_FOUND', '未找到对应文献记录', 404);
-    if (role === 'session' && paper.lastSessionId !== session.id) {
+    if (role === 'session' && !sessionMayReadPaper(paper, session.id)) {
       throw new RuntimeError('FORBIDDEN', '会话分享链接只能访问本会话文献', 403);
     }
     return {
@@ -421,7 +421,7 @@ export async function registerPaperReadingRoutes(
     const role = getRole(request);
     const resolved = await store.resolveReadablePdfPath(request.params.paperId);
     if (!resolved) throw new RuntimeError('PAPER_NOT_FOUND', 'PDF 文件不存在或已被移除', 404);
-    if (role === 'session' && resolved.record.lastSessionId !== session.id) {
+    if (role === 'session' && !sessionMayReadPaper(resolved.record, session.id)) {
       throw new RuntimeError('FORBIDDEN', '会话分享链接只能访问本会话文献', 403);
     }
     if (isSensitivePath(resolved.path)) {
@@ -449,7 +449,7 @@ export async function registerPaperReadingRoutes(
     const role = getRole(request);
     const resolved = await store.resolveReadablePdfPath(request.params.paperId);
     if (!resolved) throw new RuntimeError('PAPER_NOT_FOUND', 'PDF 文件不存在或已被移除', 404);
-    if (role === 'session' && resolved.record.lastSessionId !== session.id) {
+    if (role === 'session' && !sessionMayReadPaper(resolved.record, session.id)) {
       throw new RuntimeError('FORBIDDEN', '会话分享链接只能导出本会话文献', 403);
     }
     if (isSensitivePath(resolved.path)) {
@@ -476,7 +476,7 @@ export async function registerPaperReadingRoutes(
       const role = getRole(request);
       const existing = await store.getPaper(request.params.paperId);
       if (!existing) throw new RuntimeError('PAPER_NOT_FOUND', '未找到对应文献记录', 404);
-      if (role === 'session' && existing.lastSessionId !== session.id) {
+      if (role === 'session' && !sessionMayReadPaper(existing, session.id)) {
         throw new RuntimeError('FORBIDDEN', '无权修改该文献状态', 403);
       }
       const paper = await store.updateReadingState(request.params.paperId, request.body ?? {});
@@ -492,7 +492,7 @@ export async function registerPaperReadingRoutes(
       const role = getRole(request);
       const existing = await store.getPaper(request.params.paperId);
       if (!existing) throw new RuntimeError('PAPER_NOT_FOUND', '未找到对应文献记录', 404);
-      if (role === 'session' && existing.lastSessionId !== session.id) {
+      if (role === 'session' && !sessionMayReadPaper(existing, session.id)) {
         throw new RuntimeError('FORBIDDEN', '无权为该文献添加标注', 403);
       }
       const result = await store.createAnnotation(request.params.paperId, request.body ?? ({} as CreateAnnotationInput));
@@ -508,7 +508,7 @@ export async function registerPaperReadingRoutes(
       const role = getRole(request);
       const existing = await store.getPaper(request.params.paperId);
       if (!existing) throw new RuntimeError('PAPER_NOT_FOUND', '未找到对应文献记录', 404);
-      if (role === 'session' && existing.lastSessionId !== session.id) {
+      if (role === 'session' && !sessionMayReadPaper(existing, session.id)) {
         throw new RuntimeError('FORBIDDEN', '无权修改该标注', 403);
       }
       return store.updateAnnotation(request.params.paperId, request.params.annotationId, request.body ?? {});
@@ -523,7 +523,7 @@ export async function registerPaperReadingRoutes(
       const role = getRole(request);
       const existing = await store.getPaper(request.params.paperId);
       if (!existing) throw new RuntimeError('PAPER_NOT_FOUND', '未找到对应文献记录', 404);
-      if (role === 'session' && existing.lastSessionId !== session.id) {
+      if (role === 'session' && !sessionMayReadPaper(existing, session.id)) {
         throw new RuntimeError('FORBIDDEN', '无权删除该标注', 403);
       }
       return store.deleteAnnotation(request.params.paperId, request.params.annotationId);

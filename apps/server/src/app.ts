@@ -45,6 +45,7 @@ import type { SourceRouterService } from './sources-router/service.js';
 import { registerTerminalWebSockets } from './terminal-ws.js';
 import { registerFsRoutes } from './fs-routes.js';
 import { expandPaperReadingAgentPrompt, registerPaperReadingRoutes } from './paper-reading/routes.js';
+import { isSessionShareRequest, redactEventForShare, redactTaskForShare } from './share-view.js';
 import { PaperReadingStore } from './paper-reading/store.js';
 import { registerLlmRoutes, type LlmRoutesOptions } from './llm/service.js';
 import { registerSideChatConfigRoutes, type SideChatConfigService } from './side-chat-config.js';
@@ -224,6 +225,12 @@ async function* pagedEvents(
  * 交给 Fastify pipe 流：背压、断开、错误处理都由它管，这里不抢 socket。
  * 不带 content-length（流式无法预知），所以浏览器按 chunked 收。
  */
+async function* redactShareEvents(events: AsyncIterable<{ sequence: number }>, share: boolean): AsyncGenerator<{ sequence: number }> {
+  for await (const event of events) {
+    yield share ? redactEventForShare(event as { sequence: number; data?: unknown }) : event;
+  }
+}
+
 function jsonArrayStream(events: AsyncIterable<unknown>): Readable {
   return Readable.from((async function* () {
     yield '[';
@@ -756,7 +763,14 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
       runtime.getRecentEvents(session.id, RECORD_EVENT_LIMIT),
       runtime.countEvents(session.id)
     ]);
-    return { session, tasks, events, eventTotal, eventsTruncated: eventTotal > events.length };
+    const share = isSessionShareRequest(request as { webClaim?: { kind?: string } | null });
+    return {
+      session,
+      tasks: share ? tasks.map(redactTaskForShare) : tasks,
+      events: share ? events.map(event => redactEventForShare(event)) : events,
+      eventTotal,
+      eventsTruncated: eventTotal > events.length
+    };
   });
   const paperReadingStore = new PaperReadingStore(join(homedir(), '.agentdock', 'paper-reading'));
   app.post<{ Params: { id: string }; Body: { prompt: string; mode?: 'queue' | 'interrupt'; origin?: string; clientMessageId?: string } }>('/api/sessions/:id/send', async (request, reply) => {
@@ -928,7 +942,10 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
       if (!Number.isInteger(limit) || limit < 1 || limit > 500 || (before !== undefined && (!Number.isInteger(before) || before < 1))) {
         throw new RuntimeError('INVALID_EVENT_PAGE', 'Invalid event page', 400);
       }
-      return runtime.getRecentEvents(request.params.id, limit, before);
+      const recent = await runtime.getRecentEvents(request.params.id, limit, before);
+      return isSessionShareRequest(request as { webClaim?: { kind?: string } | null })
+        ? recent.map(event => redactEventForShare(event))
+        : recent;
     }
     if (request.query.compact === 'thinking') return runtime.getCompactedEvents(request.params.id, Number(request.query.after ?? 0));
     // 原始事件回放不给 limit：调用方要的就是完整历史，截断即功能回归，所以改成流式写出
@@ -939,7 +956,8 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
     // 有界返回：先钉住快照上界。这是有限 JSON 响应，不能像 SSE 那样一直追新事件，
     // 否则活跃会话上新行不断，响应永远写不完。
     const through = await runtime.maxEventSequence(request.params.id);
-    return jsonArrayStream(pagedEvents((cursor, limit) => runtime.getEventPage(request.params.id, cursor, limit), after, through));
+    const share = isSessionShareRequest(request as { webClaim?: { kind?: string } | null });
+    return jsonArrayStream(redactShareEvents(pagedEvents((cursor, limit) => runtime.getEventPage(request.params.id, cursor, limit), after, through), share));
   });
   // 导入会话从外部 Agent 同步新轮次。Codex 桌面端等仍开着该线程时会报 active writer，翻成可操作的提示。
   app.post<{ Params: { id: string } }>('/api/sessions/:id/sync-external', async request => {
@@ -963,7 +981,12 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
       throw new RuntimeError('SYNC_FAILED', `同步外部会话失败：${detail}`, 502);
     }
   });
-  app.get<{ Params: { id: string } }>('/api/sessions/:id/tasks', async request => runtime.getTasks(request.params.id));
+  app.get<{ Params: { id: string } }>('/api/sessions/:id/tasks', async request => {
+    const tasks = await runtime.getTasks(request.params.id);
+    return isSessionShareRequest(request as { webClaim?: { kind?: string } | null })
+      ? tasks.map(redactTaskForShare)
+      : tasks;
+  });
   // 轮次锚点图：只回每轮的边界与过程条数，不回事件体。轨迹面板整个生命周期只请求一次——
   // 锚点扫描要读该会话的全部 text 事件，重会话实测 184 ms，不能按轮算。
   app.get<{ Params: { id: string } }>('/api/sessions/:id/turns', async (request, reply) => {
@@ -993,10 +1016,13 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
       before = turn.endSequence;
     }
     const events = await runtime.getTurnEvents(session.id, { after, before, limit, maxBytes: TURN_EVENT_BYTE_LIMIT });
+    const visibleEvents = isSessionShareRequest(request as { webClaim?: { kind?: string } | null })
+      ? events.map(event => redactEventForShare(event))
+      : events;
     // 序号在窗口内唯一，所以「最后一条的序号 < before - 1」就说明后面还有行没取。
     // 事件是分片推的，LIMIT 截在原始行上，这里必须把「只给了这一段」说出来。
     const lastSequence = events.at(-1)?.sequence;
-    return { taskId: request.params.taskId, after, before, events, nextAfter: lastSequence ?? after, truncated: lastSequence !== undefined && lastSequence < before - 1 };
+    return { taskId: request.params.taskId, after, before, events: visibleEvents, nextAfter: lastSequence ?? after, truncated: lastSequence !== undefined && lastSequence < before - 1 };
   });
   app.get<{
     Params: { id: string };
@@ -1220,12 +1246,14 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
     const stream = openSseStream({ request, reply, streams });
     if (stream.isClosed()) return;
     let lastSequence = after;
+    const share = isSessionShareRequest(request as { webClaim?: { kind?: string } | null });
     const write = (event: any) => {
-      if (typeof event?.sequence === 'number') {
-        if (event.sequence <= lastSequence) return true;
-        lastSequence = event.sequence;
+      const payload = share ? redactEventForShare(event) : event;
+      if (typeof payload?.sequence === 'number') {
+        if (payload.sequence <= lastSequence) return true;
+        lastSequence = payload.sequence;
       }
-      return stream.write(`id: ${event.sequence}\nevent: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
+      return stream.write(`id: ${payload.sequence}\nevent: ${payload.type}\ndata: ${JSON.stringify(payload)}\n\n`);
     };
     // 回放历史：逐行迭代 + 尊重背压。以前是 getEvents 先把整段历史物化成对象再逐条 write，
     // 实测 145 万行 / 235 MB 的会话能直接把 daemon 拖到 OOM；写不动 socket 还继续全速生产，

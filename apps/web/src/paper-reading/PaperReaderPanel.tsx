@@ -47,6 +47,7 @@ import { PdfPageCanvas } from './PdfPageCanvas';
 import {
   buildNotesSummaryPrompt,
   buildPaperActionPrompt,
+  classifyTextSelectionPages,
   cleanSelectedPdfText,
   computeAnnotationRectsFromRange,
   exportAnnotationsMarkdown,
@@ -68,6 +69,7 @@ interface SelectionSnapshot {
   text: string;
   rects: PaperNormalizedRect[];
   anchorRect: DOMRect;
+  crossPage?: boolean;
 }
 
 interface ContextMenuState {
@@ -112,6 +114,7 @@ function formatFileSize(bytes: number): string {
 export function PaperReaderPanel({
   tabId,
   sessionId,
+  chatSessionId,
   initialPath,
   initialPaperId,
   initialTitle,
@@ -123,7 +126,10 @@ export function PaperReaderPanel({
   onClose
 }: {
   tabId?: string;
+  /** 读取 PDF 与批注所用的会话（可以是侧栏会话）。 */
   sessionId: string;
+  /** Ask / 总结投递到的聊天。与文件访问会话分开，避免副屏文献的引用进不了当前主聊天。 */
+  chatSessionId?: string;
   initialPath?: string;
   initialPaperId?: string;
   initialTitle?: string;
@@ -138,6 +144,7 @@ export function PaperReaderPanel({
   const qc = useQueryClient();
   const dispatchPaperPrompt = useDockStore(state => state.dispatchPaperPrompt);
   const dispatchPaperQuote = useDockStore(state => state.dispatchPaperQuote);
+  const quoteSessionId = chatSessionId || sessionId;
   const syncPaperTab = useDockStore(state => state.syncPaperTab);
 
   const rootRef = useRef<HTMLDivElement>(null);
@@ -157,6 +164,8 @@ export function PaperReaderPanel({
   const [dragActive, setDragActive] = useState(false);
 
   const [pdfDoc, setPdfDoc] = useState<PDFDocumentProxy | undefined>(undefined);
+  const [pdfBinding, setPdfBinding] = useState<{ paperId: string; fileUrl: string } | undefined>(undefined);
+  const viewRef = useRef({ sessionId, paperId: undefined as string | undefined, fileUrl: undefined as string | undefined });
   const [numPages, setNumPages] = useState(0);
   const [basePageSize, setBasePageSize] = useState<{ width: number; height: number }>({ width: 612, height: 792 });
   const [scale, setScale] = useState(1.1);
@@ -180,6 +189,14 @@ export function PaperReaderPanel({
   const [inlineTranslation, setInlineTranslation] = useState<InlineTranslationState | null>(null);
   const translateAbortRef = useRef<(() => void) | null>(null);
   const [savingAnnotation, setSavingAnnotation] = useState(false);
+  viewRef.current = { sessionId, paperId: paper?.paperId, fileUrl };
+  const pdfReady = Boolean(
+    pdfDoc
+    && paper
+    && fileUrl
+    && pdfBinding?.paperId === paper.paperId
+    && pdfBinding.fileUrl === fileUrl
+  );
 
   const [flashingPage, setFlashingPage] = useState<number | undefined>(undefined);
   const [pulsingAnnotationId, setPulsingAnnotationId] = useState<string | undefined>(undefined);
@@ -368,17 +385,26 @@ export function PaperReaderPanel({
     }
   }, [autoResume, disabledReason, initialPaperId, initialPath, initialTitle, numPages, openDocument, openNonce, paper?.lastPath, paper?.paperId, scrollToPage, sessionId, targetAnchorText, targetPage]);
 
-  // Load PDF document via pdf.js whenever fileUrl changes
+  // Load PDF document via pdf.js whenever fileUrl changes.
+  // pdfBinding 只在这份文档加载完成后写入，渲染端在身份对齐前不挂旧页面。
   useEffect(() => {
     if (!fileUrl || !paper) {
       setPdfDoc(undefined);
+      setPdfBinding(undefined);
       setNumPages(0);
       return;
     }
+    const paperId = paper.paperId;
+    const requestedUrl = fileUrl;
     let cancelled = false;
+    setPdfDoc(current => {
+      void current?.cleanup().catch(() => undefined);
+      return undefined;
+    });
+    setPdfBinding(undefined);
     pageTextsCacheRef.current.clear();
     const loadingTask = pdfjsLib.getDocument({
-      url: fileUrl,
+      url: requestedUrl,
       cMapUrl: '/pdfjs/cmaps/',
       cMapPacked: true,
       withCredentials: true
@@ -390,17 +416,19 @@ export function PaperReaderPanel({
         return;
       }
       setPdfDoc(doc);
+      setPdfBinding({ paperId, fileUrl: requestedUrl });
       setNumPages(doc.numPages);
       const firstPage = await doc.getPage(1);
       if (cancelled) return;
       const vp = firstPage.getViewport({ scale: 1 });
       setBasePageSize({ width: vp.width, height: vp.height });
 
-      if (paper.pageCount !== doc.numPages) {
-        void api.paperUpdateState(sessionId, paper.paperId, { pageCount: doc.numPages }).catch(() => undefined);
+      if (viewRef.current.paperId === paperId && viewRef.current.fileUrl === requestedUrl && paper.pageCount !== doc.numPages) {
+        void api.paperUpdateState(sessionId, paperId, { pageCount: doc.numPages }).catch(() => undefined);
       }
     }).catch(error => {
       if (cancelled) return;
+      setPdfBinding(undefined);
       setOpenError(error instanceof Error ? error.message : L('PDF 解析失败', 'Failed to load PDF'));
     });
 
@@ -412,16 +440,16 @@ export function PaperReaderPanel({
 
   // Auto-fit width once PDF page size & viewport are known
   useEffect(() => {
-    if (!autoFitPending || !pdfDoc || !viewportRef.current || basePageSize.width <= 0) return;
+    if (!pdfReady || !autoFitPending || !pdfDoc || !viewportRef.current || basePageSize.width <= 0) return;
     const available = Math.max(260, viewportRef.current.clientWidth - 40);
     const fitScale = Math.min(2.2, Math.max(0.55, Math.round((available / basePageSize.width) * 100) / 100));
     setScale(fitScale);
     setAutoFitPending(false);
-  }, [autoFitPending, basePageSize.width, pdfDoc]);
+  }, [autoFitPending, basePageSize.width, pdfDoc, pdfReady]);
 
   // Jump to remembered scroll position / page once pages mount & scale settles
   useEffect(() => {
-    if (!pdfDoc || numPages <= 0 || autoFitPending || !paper) return;
+    if (!pdfReady || !pdfDoc || numPages <= 0 || autoFitPending || !paper) return;
     const saved = loadSessionReadingState(sessionId);
     const samePaper = Boolean(saved && saved.paperId === paper.paperId);
     if (targetPage !== undefined && targetPage > 1 && (!samePaper || !saved?.scrollTop)) {
@@ -441,12 +469,12 @@ export function PaperReaderPanel({
       scrollToPage(goal, Boolean(targetPage));
     });
     return () => window.cancelAnimationFrame(raf);
-  }, [pdfDoc, numPages, autoFitPending, paper?.paperId]);
+  }, [pdfDoc, pdfReady, numPages, autoFitPending, paper?.paperId]);
 
   // Track current visible page on scroll
   useEffect(() => {
     const viewport = viewportRef.current;
-    if (!viewport || !pdfDoc || !paper) return;
+    if (!viewport || !pdfReady || !pdfDoc || !paper) return;
     let rafId: number | undefined;
     const onScroll = () => {
       setSelection(null);
@@ -485,7 +513,7 @@ export function PaperReaderPanel({
       if (rafId !== undefined) window.cancelAnimationFrame(rafId);
       viewport.removeEventListener('scroll', onScroll);
     };
-  }, [currentPage, paper, pdfDoc, scheduleSaveReadingState]);
+  }, [currentPage, paper, pdfDoc, pdfReady, scheduleSaveReadingState]);
 
   // Resolve current text selection inside the PDF viewport
   const captureSelectionSnapshot = useCallback((): SelectionSnapshot | null => {
@@ -495,10 +523,25 @@ export function PaperReaderPanel({
     if (!text) return null;
     const range = sel.getRangeAt(0);
     const startEl = range.startContainer instanceof Element ? range.startContainer : range.startContainer.parentElement;
+    const endEl = range.endContainer instanceof Element ? range.endContainer : range.endContainer.parentElement;
     const pageEl = startEl?.closest<HTMLElement>('[data-paper-page]');
+    const endPageEl = endEl?.closest<HTMLElement>('[data-paper-page]');
     if (!pageEl || !viewportRef.current?.contains(pageEl)) return null;
     const pageNum = Number(pageEl.dataset.paperPage);
+    const endPageNum = Number(endPageEl?.dataset.paperPage);
+    const pages = [pageNum, endPageNum].filter(page => Number.isFinite(page));
+    const classified = classifyTextSelectionPages(pages);
     if (!Number.isFinite(pageNum) || pageNum < 1) return null;
+    if (classified.crossPage) {
+      const anchorRect = range.getBoundingClientRect();
+      return {
+        page: pageNum,
+        text,
+        rects: [],
+        anchorRect,
+        crossPage: true
+      };
+    }
     const pageRect = pageEl.getBoundingClientRect();
     const rects = computeAnnotationRectsFromRange(range, pageRect);
     const clientRects = Array.from(range.getClientRects()).filter(r => r.width > 0 && r.height > 0);
@@ -512,25 +555,37 @@ export function PaperReaderPanel({
     };
   }, []);
 
+  const rejectCrossPageSelection = useCallback((snap: SelectionSnapshot | null) => {
+    if (!snap?.crossPage) return false;
+    setSelection(null);
+    setContextMenu(null);
+    window.getSelection()?.removeAllRanges();
+    showNotice(L('请在同一页内选择文字后再高亮或引用', 'Select text on a single page before highlighting or quoting'));
+    return true;
+  }, [L, showNotice]);
+
   const handleViewportMouseUp = useCallback((event: React.MouseEvent) => {
-    if (event.button !== 0) return;
+    if (event.button !== 0 || !pdfReady) return;
     window.requestAnimationFrame(() => {
       const snap = captureSelectionSnapshot();
+      if (rejectCrossPageSelection(snap)) return;
       setSelection(snap);
     });
-  }, [captureSelectionSnapshot]);
+  }, [captureSelectionSnapshot, pdfReady, rejectCrossPageSelection]);
 
   const handleViewportContextMenu = useCallback((event: React.MouseEvent) => {
+    if (!pdfReady) return;
     const snap = captureSelectionSnapshot();
     if (!snap) return;
     event.preventDefault();
+    if (rejectCrossPageSelection(snap)) return;
     setSelection(snap);
     setContextMenu({
       x: event.clientX,
       y: event.clientY,
       selection: snap
     });
-  }, [captureSelectionSnapshot]);
+  }, [captureSelectionSnapshot, pdfReady, rejectCrossPageSelection]);
 
   const dismissInlineTranslation = useCallback(() => {
     translateAbortRef.current?.();
@@ -632,7 +687,7 @@ export function PaperReaderPanel({
     if (!paper) return;
     const cleaned = cleanSelectedPdfText(payload.text);
     if (!cleaned) return;
-    dispatchPaperQuote(sessionId, {
+    dispatchPaperQuote(quoteSessionId, {
       paperId: paper.paperId,
       title: paper.title,
       page: payload.page,
@@ -643,7 +698,7 @@ export function PaperReaderPanel({
     setEditingAnnotation(null);
     window.getSelection()?.removeAllRanges();
     showNotice(L('已引用到左侧输入框', 'Quoted into chat input'));
-  }, [L, dispatchPaperQuote, paper, sessionId, showNotice]);
+  }, [L, dispatchPaperQuote, paper, quoteSessionId, showNotice]);
 
   // Quick dispatch action -> Left Chat Session
   const runQuickChatAction = useCallback((
@@ -660,7 +715,7 @@ export function PaperReaderPanel({
       quote: payload.text
     });
     const shouldAutoSend = overrideAutoSend ?? (action === 'ask' ? false : autoSendQuickActions);
-    dispatchPaperPrompt(sessionId, prompt, shouldAutoSend);
+    dispatchPaperPrompt(quoteSessionId, prompt, shouldAutoSend);
     setSelection(null);
     setContextMenu(null);
     window.getSelection()?.removeAllRanges();
@@ -669,14 +724,15 @@ export function PaperReaderPanel({
         ? L('已发送到左侧对话', 'Sent to chat')
         : L('已填入左侧输入框', 'Inserted into chat composer')
     );
-  }, [L, autoSendQuickActions, dispatchPaperPrompt, paper, sessionId, showNotice]);
+  }, [L, autoSendQuickActions, dispatchPaperPrompt, paper, quoteSessionId, showNotice]);
 
   // Create Zotero-style highlight annotation and auto-save
   const createHighlight = useCallback(async (
     snap: SelectionSnapshot,
     options: { color: PaperAnnotationColor }
   ) => {
-    if (!paper) return;
+    if (!paper || !fileUrl || snap.crossPage) return;
+    const viewed = { sessionId, paperId: paper.paperId, fileUrl };
     setSavingAnnotation(true);
     try {
       const result = await api.paperCreateAnnotation(sessionId, paper.paperId, {
@@ -688,6 +744,8 @@ export function PaperReaderPanel({
         tags: [],
         rects: snap.rects
       });
+      const current = viewRef.current;
+      if (current.sessionId !== viewed.sessionId || current.paperId !== viewed.paperId || current.fileUrl !== viewed.fileUrl) return;
       setPaper(result.paper);
       setSelection(null);
       setContextMenu(null);
@@ -699,16 +757,19 @@ export function PaperReaderPanel({
     } finally {
       setSavingAnnotation(false);
     }
-  }, [L, paper, qc, sessionId, showNotice]);
+  }, [L, fileUrl, paper, qc, sessionId, showNotice]);
 
   const updateAnnotationColor = useCallback(async (
     annotationId: string,
     color: PaperAnnotationColor
   ) => {
-    if (!paper) return;
+    if (!paper || !fileUrl) return;
+    const viewed = { sessionId, paperId: paper.paperId, fileUrl };
     setSavingAnnotation(true);
     try {
       const result = await api.paperUpdateAnnotation(sessionId, paper.paperId, annotationId, { color });
+      const current = viewRef.current;
+      if (current.sessionId !== viewed.sessionId || current.paperId !== viewed.paperId || current.fileUrl !== viewed.fileUrl) return;
       setPaper(result.paper);
       setEditingAnnotation(prev =>
         prev && prev.annotation.id === annotationId
@@ -721,13 +782,16 @@ export function PaperReaderPanel({
     } finally {
       setSavingAnnotation(false);
     }
-  }, [L, paper, qc, sessionId, showNotice]);
+  }, [L, fileUrl, paper, qc, sessionId, showNotice]);
 
   const removeAnnotation = useCallback(async (annotationId: string) => {
-    if (!paper) return;
+    if (!paper || !fileUrl) return;
+    const viewed = { sessionId, paperId: paper.paperId, fileUrl };
     setSavingAnnotation(true);
     try {
       const result = await api.paperDeleteAnnotation(sessionId, paper.paperId, annotationId);
+      const current = viewRef.current;
+      if (current.sessionId !== viewed.sessionId || current.paperId !== viewed.paperId || current.fileUrl !== viewed.fileUrl) return;
       setPaper(result.paper);
       setEditingAnnotation(prev => (prev?.annotation.id === annotationId ? null : prev));
       setContextMenu(null);
@@ -738,7 +802,7 @@ export function PaperReaderPanel({
     } finally {
       setSavingAnnotation(false);
     }
-  }, [L, paper, qc, sessionId, showNotice]);
+  }, [L, fileUrl, paper, qc, sessionId, showNotice]);
 
   const copyText = useCallback(async (text: string) => {
     try {
@@ -753,7 +817,7 @@ export function PaperReaderPanel({
   // Full-text search across all PDF pages
   useEffect(() => {
     const q = findQuery.trim().toLowerCase();
-    if (!q || !pdfDoc || !findOpen) {
+    if (!q || !pdfReady || !pdfDoc || !findOpen) {
       setFindMatches([]);
       setFindIndex(0);
       return;
@@ -799,7 +863,7 @@ export function PaperReaderPanel({
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [findOpen, findQuery, pdfDoc, scrollToPage]);
+  }, [findOpen, findQuery, pdfDoc, pdfReady, scrollToPage]);
 
   const stepFindMatch = (delta: number) => {
     if (!findMatches.length) return;
@@ -1290,7 +1354,7 @@ export function PaperReaderPanel({
               <div className="mx-auto mt-10 max-w-md rounded-xl border border-red-200 bg-red-50 p-4 text-[12.5px] text-red-700">
                 {openError}
               </div>
-            ) : !pdfDoc ? (
+            ) : !pdfDoc || !pdfReady ? (
               <div className="flex h-full items-center justify-center gap-2 text-[12.5px] text-zinc-500">
                 <Spinner size={14} />
                 <span>{L('正在渲染 PDF 页面…', 'Rendering PDF pages…')}</span>
@@ -1345,7 +1409,7 @@ export function PaperReaderPanel({
           </div>
 
           {/* Floating Bottom Pager Pill */}
-          {pdfDoc && numPages > 0 && (
+          {pdfReady && pdfDoc && numPages > 0 && (
             <div
               data-paper-floating=""
               className="pointer-events-auto absolute bottom-3 left-1/2 z-10 flex -translate-x-1/2 items-center gap-1 rounded-full border border-zinc-200 bg-white/92 px-2 py-1 text-[11.5px] shadow-md backdrop-blur"

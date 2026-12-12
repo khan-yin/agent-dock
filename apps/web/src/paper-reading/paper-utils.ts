@@ -622,3 +622,33 @@ export function computeAnnotationRectsFromRange(
   }
   return merged;
 }
+
+/**
+ * 选区涉及的页码。跨页时不能把整段文字记成第一页的批注。
+ */
+export function classifyTextSelectionPages(pages: number[]): { crossPage: boolean; page?: number } {
+  const unique: number[] = [];
+  for (const page of pages) {
+    if (!Number.isInteger(page) || page < 1 || unique.includes(page)) continue;
+    unique.push(page);
+  }
+  if (unique.length > 1) return { crossPage: true };
+  if (unique.length === 1) return { crossPage: false, page: unique[0] };
+  return { crossPage: false };
+}
+
+/**
+ * 阅读器自动发送前，输入框里若已有草稿、附件或其它引用，改为追加，避免提交时清掉它们。
+ * 追加不走 send，因此请求成功或失败都不会改写原草稿和附件。
+ */
+export function planPaperAutoSend(input: {
+  autoSend: boolean;
+  canSend: boolean;
+  liveDraft: string;
+  attachmentCount: number;
+  hasOtherQuote: boolean;
+}): 'send' | 'append' {
+  const hasUncommitted = Boolean(input.liveDraft.trim()) || input.attachmentCount > 0 || input.hasOtherQuote;
+  if (input.autoSend && input.canSend && !hasUncommitted) return 'send';
+  return 'append';
+}

@@ -19,6 +19,55 @@ function formatPdfDate(iso: string): string {
   return `D:${date.getUTCFullYear()}${pad(date.getUTCMonth() + 1)}${pad(date.getUTCDate())}${pad(date.getUTCHours())}${pad(date.getUTCMinutes())}${pad(date.getUTCSeconds())}Z`;
 }
 
+function normalizePageRotation(angle: number): 0 | 90 | 180 | 270 {
+  const normalized = ((Math.round(angle) % 360) + 360) % 360;
+  if (normalized === 90 || normalized === 180 || normalized === 270) return normalized;
+  return 0;
+}
+
+/**
+ * 网页高亮矩形是相对「显示后的页面」的归一化坐标（左上角为原点，已含 /Rotate）。
+ * PDF 标注落在未旋转的用户空间。把显示坐标按顺时针 /Rotate 映射回去。
+ * 0° 时与原先「左上 → 左下原点」的换算一致。
+ */
+export function displayNormalizedRectToPdf(
+  rect: { x: number; y: number; w: number; h: number },
+  rotation: number,
+  box: { originX: number; originY: number; width: number; height: number }
+): { rect: [number, number, number, number]; quad: number[] } | undefined {
+  const pageWidth = box.width;
+  const pageHeight = box.height;
+  if (pageWidth <= 0 || pageHeight <= 0 || rect.w <= 0 || rect.h <= 0) return undefined;
+  const turn = normalizePageRotation(rotation);
+  const point = (nx: number, ny: number): [number, number] => {
+    switch (turn) {
+      case 90:
+        return [box.originX + ny * pageWidth, box.originY + nx * pageHeight];
+      case 180:
+        return [box.originX + (1 - nx) * pageWidth, box.originY + ny * pageHeight];
+      case 270:
+        return [box.originX + (1 - ny) * pageWidth, box.originY + (1 - nx) * pageHeight];
+      default:
+        return [box.originX + nx * pageWidth, box.originY + (1 - ny) * pageHeight];
+    }
+  };
+  const tl = point(rect.x, rect.y);
+  const tr = point(rect.x + rect.w, rect.y);
+  const bl = point(rect.x, rect.y + rect.h);
+  const br = point(rect.x + rect.w, rect.y + rect.h);
+  const xs = [tl[0], tr[0], bl[0], br[0]];
+  const ys = [tl[1], tr[1], bl[1], br[1]];
+  const minX = Math.min(...xs);
+  const minY = Math.min(...ys);
+  const maxX = Math.max(...xs);
+  const maxY = Math.max(...ys);
+  if (maxX - minX <= 0 || maxY - minY <= 0) return undefined;
+  return {
+    rect: [minX, minY, maxX, maxY],
+    quad: [...tl, ...tr, ...bl, ...br]
+  };
+}
+
 function buildAnnotationContents(ann: PaperAnnotation): string {
   const parts: string[] = [];
   if (ann.comment.trim()) parts.push(ann.comment.trim());
@@ -48,6 +97,8 @@ export async function exportAnnotatedPdf(
     const pageWidth = box.width;
     const pageHeight = box.height;
     if (pageWidth <= 0 || pageHeight <= 0) continue;
+    const rotation = page.getRotation().angle;
+    const userBox = { originX, originY, width: pageWidth, height: pageHeight };
 
     const rgb = ZOTERO_RGB[ann.color] ?? ZOTERO_RGB.yellow;
     const colorArray = context.obj(rgb.map(v => PDFNumber.of(v)));
@@ -66,18 +117,13 @@ export async function exportAnnotatedPdf(
       const quads: number[] = [];
 
       for (const r of ann.rects) {
-        const x1 = originX + r.x * pageWidth;
-        const x2 = originX + (r.x + r.w) * pageWidth;
-        // PDF 坐标系原点在左下角；前端归一化坐标原点在左上角
-        const y2 = originY + (1 - r.y) * pageHeight;
-        const y1 = originY + (1 - (r.y + r.h)) * pageHeight;
-        if (x2 <= x1 || y2 <= y1) continue;
-        minX = Math.min(minX, x1);
-        minY = Math.min(minY, y1);
-        maxX = Math.max(maxX, x2);
-        maxY = Math.max(maxY, y2);
-        // ISO 32000-1 §12.5.6.10 QuadPoints: top-left, top-right, bottom-left, bottom-right
-        quads.push(x1, y2, x2, y2, x1, y1, x2, y1);
+        const mapped = displayNormalizedRectToPdf(r, rotation, userBox);
+        if (!mapped) continue;
+        minX = Math.min(minX, mapped.rect[0]);
+        minY = Math.min(minY, mapped.rect[1]);
+        maxX = Math.max(maxX, mapped.rect[2]);
+        maxY = Math.max(maxY, mapped.rect[3]);
+        quads.push(...mapped.quad);
       }
 
       if (quads.length === 0) continue;
@@ -86,8 +132,15 @@ export async function exportAnnotatedPdf(
     } else {
       subtypeName = 'Text';
       const first = ann.rects[0];
-      const x = first ? originX + Math.min(0.95, first.x + first.w) * pageWidth : originX + pageWidth - 36;
-      const y = first ? originY + (1 - first.y) * pageHeight : originY + pageHeight - 36;
+      const anchor = first
+        ? displayNormalizedRectToPdf(
+          { x: Math.min(0.95, first.x + first.w), y: first.y, w: 0.01, h: 0.01 },
+          rotation,
+          userBox
+        )
+        : undefined;
+      const x = anchor ? anchor.quad[0]! : originX + pageWidth - 36;
+      const y = anchor ? anchor.quad[1]! : originY + pageHeight - 36;
       rectArray = [x, Math.max(originY, y - 20), Math.min(originX + pageWidth, x + 20), y];
     }
 

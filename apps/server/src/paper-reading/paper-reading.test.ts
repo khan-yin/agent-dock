@@ -1,12 +1,13 @@
 import Fastify from 'fastify';
-import { PDFArray, PDFDict, PDFDocument, PDFHexString, PDFName } from 'pdf-lib';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { degrees, PDFArray, PDFDict, PDFDocument, PDFHexString, PDFName, PDFNumber } from 'pdf-lib';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { RuntimeError } from '@agent-dock/agent-dock-shared';
 import { expandPaperReadingAgentPrompt, registerPaperReadingRoutes } from './routes.js';
-import { PaperReadingStore } from './store.js';
+import { displayNormalizedRectToPdf, exportAnnotatedPdf } from './pdf-export.js';
+import { commitRecordThenIndex, PaperReadingStore, sessionMayReadPaper } from './store.js';
 
 const MINIMAL_PDF = Buffer.from(
   '%PDF-1.4\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n2 0 obj << /Type /Pages /Kids [] /Count 0 >> endobj\nxref\n0 3\n0000000000 65535 f \n0000000009 00000 n \n0000000058 00000 n \ntrailer << /Size 3 /Root 1 0 R >>\nstartxref\n109\n%%EOF\n',
@@ -355,5 +356,119 @@ describe('PaperReadingStore & routes', () => {
     // Normal prompt without [paper:...] stays untouched
     const normal = await expandPaperReadingAgentPrompt(store, 'ses-1', 'master', 'hello world');
     expect(normal).toBeUndefined();
+  });
+
+  it('pins the hashed bytes and keeps every session authorized to read that copy', async () => {
+    const homeDir = makeTempDir('paper-share-home-');
+    const wsA = makeTempDir('paper-share-a-');
+    const wsB = makeTempDir('paper-share-b-');
+    const pdfA = join(wsA, 'a.pdf');
+    const pdfB = join(wsB, 'b.pdf');
+    writeFileSync(pdfA, MINIMAL_PDF);
+    writeFileSync(pdfB, MINIMAL_PDF);
+    const changed = Buffer.concat([MINIMAL_PDF, Buffer.from('\n% changed\n')]);
+
+    const store = new PaperReadingStore(join(homeDir, '.agentdock', 'paper-reading'));
+    const openedA = await store.openPaper({ filePath: pdfA, sessionId: 'ses-1' });
+    const openedB = await store.openPaper({ filePath: pdfB, sessionId: 'ses-2' });
+    expect(openedB.paperId).toBe(openedA.paperId);
+    expect(openedB.lastPath).toBe(pdfA);
+    expect(openedB.sessionPaths).toMatchObject({ 'ses-1': pdfA, 'ses-2': pdfB });
+    expect(sessionMayReadPaper(openedB, 'ses-1')).toBe(true);
+    expect(sessionMayReadPaper(openedB, 'ses-2')).toBe(true);
+    expect(readFileSync(openedB.pinnedPath!).equals(MINIMAL_PDF)).toBe(true);
+
+    writeFileSync(pdfA, changed);
+    const still = await store.resolveReadablePdfPath(openedA.paperId, 'ses-1');
+    expect(readFileSync(still!.path).equals(MINIMAL_PDF)).toBe(true);
+
+    const reopened = await store.openPaper({ filePath: pdfA, sessionId: 'ses-1' });
+    expect(reopened.paperId).not.toBe(openedA.paperId);
+    expect(readFileSync(reopened.pinnedPath!).equals(changed)).toBe(true);
+  });
+
+  it('asks the user to reopen by path when a workspace PDF no longer matches its id', async () => {
+    const homeDir = makeTempDir('paper-stale-home-');
+    const ws = makeTempDir('paper-stale-ws-');
+    const pdfPath = join(ws, 'paper.pdf');
+    writeFileSync(pdfPath, MINIMAL_PDF);
+    const store = new PaperReadingStore(join(homeDir, '.agentdock', 'paper-reading'));
+    const opened = await store.openPaper({ filePath: pdfPath, sessionId: 'ses-1' });
+    rmSync(opened.pinnedPath!);
+    writeFileSync(pdfPath, Buffer.concat([MINIMAL_PDF, Buffer.from('\n% replaced\n')]));
+    await expect(store.resolveReadablePdfPath(opened.paperId, 'ses-1')).rejects.toMatchObject({
+      code: 'PAPER_CONTENT_CHANGED'
+    });
+  });
+
+  it('treats the paper record as committed when the index replace fails', async () => {
+    const order: string[] = [];
+    await expect(commitRecordThenIndex(
+      async () => { order.push('record'); throw new Error('disk'); },
+      async () => { order.push('index'); },
+      async () => { order.push('rebuild'); }
+    )).rejects.toThrow('disk');
+    expect(order).toEqual(['record']);
+
+    const rebuilt = await commitRecordThenIndex(
+      async () => { order.push('record-ok'); },
+      async () => { throw new Error('index'); },
+      async () => { order.push('rebuild-ok'); }
+    );
+    expect(rebuilt).toBe('rebuilt');
+
+    const kept = await commitRecordThenIndex(
+      async () => undefined,
+      async () => { throw new Error('index'); },
+      async () => { throw new Error('rebuild'); }
+    );
+    expect(kept).toBe('record-only');
+
+    const homeDir = makeTempDir('paper-index-home-');
+    const ws = makeTempDir('paper-index-ws-');
+    const pdfPath = join(ws, 'paper.pdf');
+    writeFileSync(pdfPath, MINIMAL_PDF);
+    const store = new PaperReadingStore(join(homeDir, '.agentdock', 'paper-reading'));
+    const opened = await store.openPaper({ filePath: pdfPath, sessionId: 'ses-1' });
+    await store.createAnnotation(opened.paperId, { page: 1, quote: 'kept', rects: [{ x: 0.1, y: 0.1, w: 0.2, h: 0.02 }] });
+    rmSync(store.indexPath);
+    await store.rebuildIndex();
+    expect((await store.lookupSummaryByPath(pdfPath))?.paperId).toBe(opened.paperId);
+    expect((await store.getPaper(opened.paperId))?.annotations).toHaveLength(1);
+  });
+
+  it('maps rotated display rects back into unrotated PDF space and leaves 0° pages unchanged', async () => {
+    const box = { originX: 0, originY: 0, width: 200, height: 400 };
+    const rect = { x: 0, y: 0, w: 0.1, h: 0.1 };
+    expect(displayNormalizedRectToPdf(rect, 0, box)?.rect).toEqual([0, 360, 20, 400]);
+    expect(displayNormalizedRectToPdf(rect, 90, box)?.rect).toEqual([0, 0, 20, 40]);
+    expect(displayNormalizedRectToPdf(rect, 180, box)?.rect).toEqual([180, 0, 200, 40]);
+    expect(displayNormalizedRectToPdf(rect, 270, box)?.rect).toEqual([180, 360, 200, 400]);
+    expect(displayNormalizedRectToPdf({ x: 0, y: 0, w: 1, h: 1 }, 90, box)?.rect).toEqual([0, 0, 200, 400]);
+
+    const doc = await PDFDocument.create();
+    const page = doc.addPage([200, 400]);
+    page.setRotation(degrees(90));
+    const exported = await exportAnnotatedPdf(await doc.save(), [{
+      id: 'ann-rot',
+      kind: 'highlight',
+      color: 'yellow',
+      page: 1,
+      quote: 'rotated',
+      comment: '',
+      tags: [],
+      rects: [rect],
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: '2026-01-01T00:00:00.000Z'
+    }]);
+    const loaded = await PDFDocument.load(exported);
+    const annots = loaded.getPages()[0]!.node.lookup(PDFName.of('Annots'), PDFArray);
+    const dict = loaded.context.lookup(annots.get(0), PDFDict);
+    const raw = dict.lookup(PDFName.of('Rect'), PDFArray);
+    const numbers = [0, 1, 2, 3].map(index => (raw.lookup(index) as PDFNumber).asNumber());
+    expect(numbers[0]).toBeCloseTo(0, 1);
+    expect(numbers[1]).toBeCloseTo(0, 1);
+    expect(numbers[2]).toBeCloseTo(20, 1);
+    expect(numbers[3]).toBeCloseTo(40, 1);
   });
 });

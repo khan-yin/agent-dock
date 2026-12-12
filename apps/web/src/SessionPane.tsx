@@ -60,7 +60,7 @@ import { fetchTaskSnapshot, mergeTaskSnapshots, upsertTask } from './task-snapsh
 import { sessionLabel, workspaceLabel } from './session-groups';
 import { useDismissOnOutsidePointer } from './useDismissOnOutsidePointer';
 import { useDockStore, type PaneKind, type PaperQuotePayload } from './store';
-import { buildPaperActionPrompt } from './paper-reading/paper-utils';
+import { buildPaperActionPrompt, planPaperAutoSend } from './paper-reading/paper-utils';
 import { createOptimisticMessageId } from './optimistic-message-id';
 import { createClientMessageId } from './client-message-id';
 import { mergePendingOptimisticMessages, shouldHoldTasksForEvents, shouldShowTimelineSkeleton, timelineTasksForRender } from './new-session-handoff';
@@ -1394,7 +1394,15 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
     }
     const dispatchedPrompt = paperDispatch.prompt;
     if (!dispatchedPrompt) return;
-    if (paperDispatch.autoSend && modelReadiness.kind !== 'blocked' && !send.isPending && !sendInFlight.current) {
+    const liveDraft = readLiveDraft();
+    const delivery = planPaperAutoSend({
+      autoSend: paperDispatch.autoSend,
+      canSend: modelReadiness.kind !== 'blocked' && !send.isPending && !sendInFlight.current,
+      liveDraft,
+      attachmentCount: composerReferences.length,
+      hasOtherQuote: Boolean(quotedText || paperQuote)
+    });
+    if (delivery === 'send') {
       const mode = busyStates.has(session.state) ? sendMode : 'queue';
       const placement = startsImmediately(session.state, mode, tasks.data) ? 'timeline' : 'queue';
       if (placement === 'timeline') timelineScroll.scrollToBottom();
@@ -1411,9 +1419,11 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
       });
       return;
     }
-    setPrompt(current => current.trim() ? `${current.trimEnd()}\n\n${dispatchedPrompt}` : dispatchedPrompt);
+    const nextDraft = liveDraft.trim() ? `${liveDraft.trimEnd()}\n\n${dispatchedPrompt}` : dispatchedPrompt;
+    composerTextarea.current?.setValue(nextDraft);
+    setPrompt(nextDraft);
     requestAnimationFrame(() => composerTextarea.current?.focus());
-  }, [modelReadiness.kind, paperDispatch, send, sendMode, session.id, session.state, tasks.data, timelineScroll]);
+  }, [composerReferences.length, modelReadiness.kind, paperDispatch, paperQuote, quotedText, send, sendMode, session.id, session.state, tasks.data, timelineScroll]);
   // 飞书来源会话：sourceId 里带 chatId，可以生成 applink 直接跳回该群/私聊。
   // 话题会话没有官方 thread 级直达链接，退化为「进群」，用 exact 标记给个提示。
   const larkLink = session.source === 'lark' ? larkSessionAppLink(session.sourceId) : undefined;

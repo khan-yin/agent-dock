@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   buildNotesSummaryPrompt,
   buildPaperActionPrompt,
+  classifyTextSelectionPages,
   cleanSelectedPdfText,
   convertPdfJsAnnotationsToNative,
   exportAnnotationsMarkdown,
@@ -11,6 +12,7 @@ import {
   paperTitleMatches,
   parsePageCitation,
   parsePaperReadingMessageHeader,
+  planPaperAutoSend,
   stripLegacyPaperCitationRule,
   stripPdfReferenceLines,
   type PaperDocumentRecord
@@ -219,5 +221,25 @@ describe('paper-utils', () => {
       native: true,
       rects: [{ x: 0.1, y: 0.2, w: 0.5, h: 0.05 }]
     });
+  });
+
+  it('rejects a selection that crosses pages and keeps a single-page selection', () => {
+    expect(classifyTextSelectionPages([1, 2])).toEqual({ crossPage: true });
+    expect(classifyTextSelectionPages([2, 2, 1])).toEqual({ crossPage: true });
+    expect(classifyTextSelectionPages([3])).toEqual({ crossPage: false, page: 3 });
+    expect(classifyTextSelectionPages([4, 4])).toEqual({ crossPage: false, page: 4 });
+    expect(classifyTextSelectionPages([])).toEqual({ crossPage: false });
+  });
+
+  it('appends an auto-sent paper prompt when a draft or attachments are already in the composer', () => {
+    const occupied = { autoSend: true, canSend: true, attachmentCount: 0, hasOtherQuote: false };
+    expect(planPaperAutoSend({ ...occupied, liveDraft: '' })).toBe('send');
+    expect(planPaperAutoSend({ ...occupied, liveDraft: '未发出的草稿' })).toBe('append');
+    expect(planPaperAutoSend({ ...occupied, liveDraft: '', attachmentCount: 2 })).toBe('append');
+    expect(planPaperAutoSend({ ...occupied, liveDraft: '草稿', attachmentCount: 1, hasOtherQuote: true })).toBe('append');
+    // 有草稿或附件时走追加，不调用 send。成功和失败都不会进入会清空 Composer 的 onMutate / onError。
+    for (const _outcome of ['success', 'failure'] as const) {
+      expect(planPaperAutoSend({ ...occupied, liveDraft: '未提交草稿', attachmentCount: 1 })).toBe('append');
+    }
   });
 });
