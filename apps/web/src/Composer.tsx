@@ -1,9 +1,11 @@
 import { type Dispatch, type ReactNode, type RefObject, type SetStateAction, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useEventListener } from 'ahooks';
+import { useQuery } from '@tanstack/react-query';
 import { AlertCircle, ArrowUp, BookOpen, Bot, BrainCircuit, Check, ChevronDown, CornerDownLeft, CornerDownRight, Cpu, File, FilePenLine, Folder, FolderOpen, Gauge, ImageIcon, ListEnd, Paperclip, Puzzle, RefreshCw, RotateCcw, Search, Settings2, ShieldAlert, Sparkles, Square, Terminal as TerminalIcon, Undo2, X, Zap } from 'lucide-react';
 import { Switch } from 'antd';
 import { ASK_USER_QUESTION_XML_TAG, BUILTIN_ASK_USER_QUESTION_PLUGIN_ID, defaultOutputPluginRegistry, localizeOutputPluginDisplay, type OutputPluginRegistry } from '@agent-dock/agent-dock-shared';
-import type { Agent, AgentModel, EngineCapabilities, ExecutionEngineId, LlmAssistContext, SessionUsageDetail, SkillReference, Task } from './api';
+import { api, type Agent, type AgentModel, type EngineCapabilities, type ExecutionEngineId, type LlmAssistContext, type SessionUsageDetail, type SkillReference, type Task } from './api';
+import { isPaperReadingAllowed } from './paper-reading/paper-access';
 import type { QueuedTask } from './timeline';
 import { describeQueuedTask, type QueuedTaskDisplayTone } from './queued-task-display';
 import { AgentIcon } from './AgentIcon';
@@ -216,6 +218,8 @@ export function Composer({ sessionId, state, value, references, quotedText, onCl
 }) {
   const L = useBi();
   const locale = useLocale();
+  const capabilities = useQuery({ queryKey: ['system-capabilities'], queryFn: api.systemCapabilities, staleTime: 300_000 });
+  const paperReadingAllowed = isPaperReadingAllowed(capabilities.data);
   const [panel, setPanel] = useState<ComposerPanel>();
   const [modelQuery, setModelQuery] = useState('');
   const [uploadError, setUploadError] = useState<string>();
@@ -995,7 +999,7 @@ export function Composer({ sessionId, state, value, references, quotedText, onCl
       {references.length > 0 && <div className="flex flex-wrap gap-1.5 px-2.5 pb-1.5 pt-1">{references.map(reference => {
         const isPdfRef = reference.kind === 'file' && isPdfFilePath(reference.value) && Boolean(sessionId);
         return <span key={reference.id} className={`flex max-w-full items-center gap-1.5 rounded-lg border px-2 py-1 text-[12px] ${isPdfRef ? 'border-blue-200 bg-blue-50/70 text-blue-700' : 'border-zinc-200 bg-zinc-50 text-zinc-600'}`}>
-          {isPdfRef ? (
+          {isPdfRef && paperReadingAllowed ? (
             <HoverTooltip content={L("在副屏阅读模式中打开此 PDF", "Open this PDF in Reading Mode")} side="top">
               <button
                 type="button"
@@ -1011,6 +1015,15 @@ export function Composer({ sessionId, state, value, references, quotedText, onCl
                 <span className="truncate font-mono">{reference.label}</span>
               </button>
             </HoverTooltip>
+          ) : isPdfRef ? (
+            <span
+              data-testid="composer-pdf-chip-disabled"
+              title={L('分享链接不支持打开 PDF', 'Share links cannot open PDFs')}
+              className="flex min-w-0 items-center gap-1.5 text-left font-medium opacity-80"
+            >
+              <BookOpen size={11} className="shrink-0"/>
+              <span className="truncate font-mono">{reference.label}</span>
+            </span>
           ) : (
             <>
               {reference.kind === 'image' ? (reference.url ? <img src={reference.url} alt={reference.label} className="h-5 w-5 rounded object-cover" /> : <ImageIcon size={11}/>) : reference.kind === 'file' ? <File size={11}/> : <Sparkles size={11}/>}

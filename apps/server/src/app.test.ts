@@ -423,7 +423,15 @@ describe('HTTP API boundary', () => {
     const selectFile = vi.fn(async () => '/Users/test/project/App.tsx');
     const discoverSkills = vi.fn(async () => [{ name: 'review', description: 'Review code', path: '/Users/test/.codex/skills/review/SKILL.md', source: 'user' as const }]);
     const app = await buildApp({} as any, { system: { platform: 'darwin', selectDirectory, selectFile, discoverSkills } }); apps.push(app);
-    expect((await app.inject({ method: 'GET', url: '/api/system/capabilities' })).json()).toEqual({ platform: 'darwin', directoryPicker: true, filePicker: true, workingDirectory: process.cwd(), homeDirectory: homedir() });
+    expect((await app.inject({ method: 'GET', url: '/api/system/capabilities' })).json()).toEqual({
+      platform: 'darwin',
+      directoryPicker: true,
+      filePicker: true,
+      workingDirectory: process.cwd(),
+      homeDirectory: homedir(),
+      accessKind: 'master',
+      paperReading: true
+    });
     expect((await app.inject({ method: 'POST', url: '/api/system/select-directory' })).json()).toEqual({ path: '/Users/test/project' });
     expect((await app.inject({ method: 'POST', url: '/api/system/select-file' })).json()).toEqual({ path: '/Users/test/project/App.tsx' });
     expect((await app.inject({ method: 'GET', url: '/api/system/skills?cwd=%2Frepo' })).json()).toEqual([{ name: 'review', description: 'Review code', path: '/Users/test/.codex/skills/review/SKILL.md', source: 'user' }]);
@@ -1011,6 +1019,17 @@ describe('web access gate', () => {
       const response = await app.inject({ method: 'GET', url: `/api/${provider}/usage?t=${token}`, ...remote });
       expect(response.statusCode).toBe(403);
     }
+  });
+
+  it('tells session share viewers that paper reading is off and blocks /papers APIs', async () => {
+    const app = await build();
+    const { issueSessionToken } = await import('./web-access.js');
+    const token = issueSessionToken('ses_x', secret);
+    const capabilities = await app.inject({ method: 'GET', url: `/api/system/capabilities?t=${token}`, ...remote });
+    expect(capabilities.statusCode).toBe(200);
+    expect(capabilities.json()).toMatchObject({ accessKind: 'session', paperReading: false });
+    expect((await app.inject({ method: 'GET', url: `/api/sessions/ses_x/papers?t=${token}`, ...remote })).statusCode).toBe(403);
+    expect((await app.inject({ method: 'POST', url: `/api/sessions/ses_x/papers/open?t=${token}`, payload: { path: 'a.pdf' }, ...remote })).statusCode).toBe(403);
   });
 
   it('trusts a bare local visit as the machine owner and plants a long-lived master cookie', async () => {

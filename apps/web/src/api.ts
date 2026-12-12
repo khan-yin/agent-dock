@@ -1446,7 +1446,17 @@ export const api = {
     json<LarkRegexPreviewResponse>('/api/lark/regex-triggers/preview', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), ...(options?.signal ? { signal: options.signal } : {}) }),
   backfillLarkRegexTrigger: (body: { ruleId?: string; ruleName?: string; botId: string; chatId: string; chatName?: string; pattern: string; flags?: string; replyMode: LarkRegexReplyMode; promptTemplate?: string; ignoreBotMessages?: boolean; ignoredSenderIds?: string[]; force?: boolean; messages: Array<{ messageId: string; text: string; senderId?: string; senderName?: string; senderType?: string; threadId?: string; rootId?: string; parentId?: string; msgType?: string; createTime?: string; createdAt?: string }> }) =>
     json<LarkRegexBackfillResponse>('/api/lark/regex-triggers/backfill', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
-  systemCapabilities: () => json<{ platform: string; directoryPicker: boolean; filePicker: boolean; workingDirectory: string; homeDirectory: string }>('/api/system/capabilities'),
+  systemCapabilities: () => json<{
+    platform: string;
+    directoryPicker: boolean;
+    filePicker: boolean;
+    workingDirectory: string;
+    homeDirectory: string;
+    /** master：控制台；session：会话分享链接。缺省按 master 处理。 */
+    accessKind?: 'master' | 'session';
+    /** 分享访客为 false：不能打开阅读模式。 */
+    paperReading?: boolean;
+  }>('/api/system/capabilities'),
   skills: (cwd?: string) => json<SkillReference[]>(`/api/system/skills${cwd ? `?cwd=${encodeURIComponent(cwd)}` : ''}`),
   selectDirectory: () => json<{ path: string }>('/api/system/select-directory', { method: 'POST', timeoutMs: LONG_API_TIMEOUT_MS }),
   selectFile: () => json<{ path: string }>('/api/system/select-file', { method: 'POST', timeoutMs: LONG_API_TIMEOUT_MS }),

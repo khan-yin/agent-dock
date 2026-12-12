@@ -1,5 +1,7 @@
 import { lazy, memo, Suspense, useCallback, useContext, useMemo, useState, type ReactNode } from 'react';
-import { QueryClientContext } from '@tanstack/react-query';
+import { QueryClientContext, useQuery } from '@tanstack/react-query';
+import { api } from './api';
+import { isPaperReadingAllowed } from './paper-reading/paper-access';
 import { useThrottle, useTimeout } from 'ahooks';
 import ReactMarkdown, { defaultUrlTransform, type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
@@ -511,6 +513,8 @@ export const MarkdownContent = memo(function MarkdownContent({
 
   const L = useBi();
   const qc = useContext(QueryClientContext);
+  const capabilities = useQuery({ queryKey: ['system-capabilities'], queryFn: api.systemCapabilities, staleTime: 300_000 });
+  const paperReadingAllowed = isPaperReadingAllowed(capabilities.data);
   const hasPaperTab = useDockStore(state =>
     Boolean(sessionId && state.tabs.some(tab => tab.kind === 'paper' && (tab.ownerSessionId === sessionId || tab.anchorSessionId === sessionId)))
   );
@@ -530,7 +534,7 @@ export const MarkdownContent = memo(function MarkdownContent({
           citedTitle = params.get('paper')?.trim() || undefined;
           citationIdx = params.get('idx')?.trim() || undefined;
         }
-        if (sessionId && (hasPaperTab || paperId || paperPath) && Number.isFinite(pageNum) && pageNum >= 1) {
+        if (paperReadingAllowed && sessionId && (hasPaperTab || paperId || paperPath) && Number.isFinite(pageNum) && pageNum >= 1) {
           const handleJump = () => {
             let targetPaperId = paperId;
             let targetPaperTitle = paperTitle;
@@ -590,6 +594,9 @@ export const MarkdownContent = memo(function MarkdownContent({
       const parsed = href ? parseFileLink(href) : undefined;
       if (parsed && sessionId) {
         const isPdf = isPdfFilePath(parsed.path);
+        if (isPdf && !paperReadingAllowed) {
+          return <span title={L('分享链接不支持打开 PDF', 'Share links cannot open PDFs')} className="inline-flex max-w-full items-baseline gap-1 rounded px-1 py-0.5 text-left align-baseline font-medium text-zinc-500"><FileText size={12} className="relative top-[1px] shrink-0 opacity-70"/><span className="min-w-0 [overflow-wrap:anywhere]">{linkChildren}</span></span>;
+        }
         return <button
           type="button"
           title={parsed.path}
@@ -700,7 +707,7 @@ export const MarkdownContent = memo(function MarkdownContent({
       if (!resolved) return null;
       return <LightboxImage src={resolved} alt={alt ?? ''} />;
     }
-  }), [L, qc, sessionId, paperId, paperTitle, paperPath, hasPaperTab, openDiagramLightbox, isStreaming, enableRichBlocks]);
+  }), [L, qc, sessionId, paperId, paperTitle, paperPath, hasPaperTab, paperReadingAllowed, openDiagramLightbox, isStreaming, enableRichBlocks]);
 
   // remark-breaks：单个换行按用户输入保留（输入框已改成 Enter 换行）。否则多行提示词会被
   // CommonMark 折叠成一整段，长命令 / 路径全挤在一起，既难读也难看。

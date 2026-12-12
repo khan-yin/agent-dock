@@ -38,6 +38,7 @@ import {
 import { MarkdownContent } from './MarkdownContent';
 import { useResolvedTheme } from './theme';
 import { useDockStore } from './store';
+import { isPaperReadingAllowed } from './paper-reading/paper-access';
 import { useBi } from './i18n';
 
 const ImageLightbox = lazy(() => import('./ImageLightbox'));
@@ -181,6 +182,8 @@ export function FileExplorerPanel({
   onClose?: () => void;
 }) {
   const L = useBi();
+  const capabilities = useQuery({ queryKey: ['system-capabilities'], queryFn: api.systemCapabilities, staleTime: 300_000 });
+  const paperReadingAllowed = isPaperReadingAllowed(capabilities.data);
   const previewPath = initialPath ? filePreviewPath(initialPath, cwd) : undefined;
   const workspacePath = initialPath ? workspacePreviewPath(initialPath, cwd) : undefined;
   const [path, setPath] = useState(workspacePath ? splitPath(workspacePath).slice(0, -1).join('/') : '');
@@ -347,7 +350,7 @@ export function FileExplorerPanel({
 
       {/* 右侧操作：PDF 伴读入口、Markdown/SVG 渲染与源码切换、下载、刷新 */}
       <div className="ml-auto flex shrink-0 items-center gap-1">
-        {selectedIsPdf && selected && !disabledReason && (
+        {selectedIsPdf && selected && !disabledReason && paperReadingAllowed && (
           <button
             type="button"
             data-testid="files-open-paper-reader"

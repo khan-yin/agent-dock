@@ -32,6 +32,9 @@ import { TaskRecoveryNotice } from './TaskRecoveryTimeline';
 import { UserMessageTime } from './SendTimeHint';
 import { Disclosure } from './Disclosure';
 import { resolveActivityPendingLabel } from './new-session-handoff';
+import { useQuery } from '@tanstack/react-query';
+import { api } from './api';
+import { isPaperReadingAllowed } from './paper-reading/paper-access';
 import { extractPdfReferencePaths, extractTurnPaperRef, parsePaperReadingMessageHeader, stripLegacyPaperCitationRule, stripPdfReferenceLines } from './paper-reading/paper-utils';
 import { useDockStore } from './store';
 import { useBi, useLocale, useT } from './i18n';
@@ -931,6 +934,8 @@ export const TimelineItem = memo(function TimelineItem({
   liveTerminalActive?: boolean;
 }) {
   const L = useBi();
+  const capabilities = useQuery({ queryKey: ['system-capabilities'], queryFn: api.systemCapabilities, staleTime: 300_000 });
+  const paperReadingAllowed = isPaperReadingAllowed(capabilities.data);
   if (event.type === 'tool_call' || event.type === 'tool_result') return <ToolCard event={event}/>;
   if (event.type === 'raw_terminal') return <RawTerminalStep event={event} live={streaming} onOpenLiveTerminal={onOpenLiveTerminal}/>;
   if (event.type === 'permission_request') return (
@@ -1040,56 +1045,89 @@ export const TimelineItem = memo(function TimelineItem({
         {injection && <BubbleInjectionBlock injection={injection}/>}
         {pdfAttachments.length > 0 && (
           <div className={`flex flex-wrap gap-2 ${text.trim() ? 'mb-2' : ''}`}>
-            {pdfAttachments.map(pdf => (
-              <button
-                key={pdf.path}
-                type="button"
-                data-testid="user-pdf-attachment"
-                onClick={() => useDockStore.getState().openPaperReader({
-                  sessionId: sessionId!,
-                  filePath: pdf.path,
-                  title: /^\d{10,}-[a-f0-9]{8,}\.pdf$/i.test(pdf.label) ? undefined : pdf.label.replace(/\.pdf$/i, '')
-                })}
-                className="group/pdf inline-flex max-w-full items-center gap-2 rounded-xl border border-zinc-200/90 bg-white/90 px-3 py-2 text-left text-[12.5px] shadow-sm transition-all hover:border-blue-300 hover:bg-blue-50/70"
-              >
-                <span className="grid h-7 w-7 shrink-0 place-items-center rounded-lg border border-red-200/80 bg-red-50 text-red-600">
-                  <BookOpen size={14}/>
-                </span>
-                <span className="min-w-0 flex-1">
-                  <span className="block truncate font-medium text-zinc-800 group-hover/pdf:text-blue-700">{pdf.label}</span>
-                  <span className="block text-[10.5px] text-zinc-400 group-hover/pdf:text-blue-600">
-                    {L('点击在副屏阅读模式中打开', 'Click to open in Reading Mode')}
+            {pdfAttachments.map(pdf => {
+              const card = (
+                <>
+                  <span className="grid h-7 w-7 shrink-0 place-items-center rounded-lg border border-red-200/80 bg-red-50 text-red-600">
+                    <BookOpen size={14}/>
                   </span>
-                </span>
-              </button>
-            ))}
+                  <span className="min-w-0 flex-1">
+                    <span className={`block truncate font-medium text-zinc-800 ${paperReadingAllowed ? 'group-hover/pdf:text-blue-700' : ''}`}>{pdf.label}</span>
+                    <span className={`block text-[10.5px] text-zinc-400 ${paperReadingAllowed ? 'group-hover/pdf:text-blue-600' : ''}`}>
+                      {paperReadingAllowed
+                        ? L('点击在副屏阅读模式中打开', 'Click to open in Reading Mode')
+                        : L('分享链接不支持打开 PDF', 'Share links cannot open PDFs')}
+                    </span>
+                  </span>
+                </>
+              );
+              return paperReadingAllowed ? (
+                <button
+                  key={pdf.path}
+                  type="button"
+                  data-testid="user-pdf-attachment"
+                  onClick={() => useDockStore.getState().openPaperReader({
+                    sessionId: sessionId!,
+                    filePath: pdf.path,
+                    title: /^\d{10,}-[a-f0-9]{8,}\.pdf$/i.test(pdf.label) ? undefined : pdf.label.replace(/\.pdf$/i, '')
+                  })}
+                  className="group/pdf inline-flex max-w-full items-center gap-2 rounded-xl border border-zinc-200/90 bg-white/90 px-3 py-2 text-left text-[12.5px] shadow-sm transition-all hover:border-blue-300 hover:bg-blue-50/70"
+                >
+                  {card}
+                </button>
+              ) : (
+                <div
+                  key={pdf.path}
+                  data-testid="user-pdf-attachment-disabled"
+                  className="inline-flex max-w-full items-center gap-2 rounded-xl border border-zinc-200/90 bg-white/90 px-3 py-2 text-left text-[12.5px] shadow-sm opacity-80"
+                >
+                  {card}
+                </div>
+              );
+            })}
           </div>
         )}
         {readingRef && (
           <div className={text.trim() ? 'mb-2' : ''}>
-            <button
-              type="button"
-              data-testid="user-paper-reading-link"
-              onClick={() => useDockStore.getState().openPaperReader({
-                sessionId: sessionId!,
-                paperId: readingRef.paperId,
-                filePath: readingRef.paperId ? undefined : readingRef.legacyPath,
-                title: readingRef.title,
-                page: readingRef.page,
-                anchorText: readingRef.anchorText
-              })}
-              className="group/pr inline-flex max-w-full items-center gap-1.5 text-left text-[13px] font-medium text-blue-600 hover:text-blue-700"
-            >
-              <BookOpen size={13} className="shrink-0" />
-              <span className="truncate underline decoration-blue-400/70 underline-offset-4 group-hover/pr:decoration-blue-600">
-                {readingRef.title}
-              </span>
-              {readingRef.page !== undefined && (
-                <span className="shrink-0 rounded bg-blue-50 px-1.5 py-0.5 text-[11px] font-normal tabular-nums text-blue-600">
-                  {L(`第 ${readingRef.page} 页`, `p.${readingRef.page}`)}
+            {paperReadingAllowed ? (
+              <button
+                type="button"
+                data-testid="user-paper-reading-link"
+                onClick={() => useDockStore.getState().openPaperReader({
+                  sessionId: sessionId!,
+                  paperId: readingRef.paperId,
+                  filePath: readingRef.paperId ? undefined : readingRef.legacyPath,
+                  title: readingRef.title,
+                  page: readingRef.page,
+                  anchorText: readingRef.anchorText
+                })}
+                className="group/pr inline-flex max-w-full items-center gap-1.5 text-left text-[13px] font-medium text-blue-600 hover:text-blue-700"
+              >
+                <BookOpen size={13} className="shrink-0" />
+                <span className="truncate underline decoration-blue-400/70 underline-offset-4 group-hover/pr:decoration-blue-600">
+                  {readingRef.title}
                 </span>
-              )}
-            </button>
+                {readingRef.page !== undefined && (
+                  <span className="shrink-0 rounded bg-blue-50 px-1.5 py-0.5 text-[11px] font-normal tabular-nums text-blue-600">
+                    {L(`第 ${readingRef.page} 页`, `p.${readingRef.page}`)}
+                  </span>
+                )}
+              </button>
+            ) : (
+              <div
+                data-testid="user-paper-reading-link-disabled"
+                className="inline-flex max-w-full items-center gap-1.5 text-left text-[13px] font-medium text-zinc-500"
+                title={L('分享链接不支持打开 PDF', 'Share links cannot open PDFs')}
+              >
+                <BookOpen size={13} className="shrink-0" />
+                <span className="truncate">{readingRef.title}</span>
+                {readingRef.page !== undefined && (
+                  <span className="shrink-0 rounded bg-zinc-100 px-1.5 py-0.5 text-[11px] font-normal tabular-nums text-zinc-500">
+                    {L(`第 ${readingRef.page} 页`, `p.${readingRef.page}`)}
+                  </span>
+                )}
+              </div>
+            )}
           </div>
         )}
         {text.trim() && <MarkdownContent sessionId={sessionId} highlightSlashCommands>{text}</MarkdownContent>}
