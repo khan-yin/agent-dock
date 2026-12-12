@@ -47,7 +47,9 @@ const files = [
   'TaskRecoverySettingsDialog.tsx',
   'TaskRecoveryTimeline.tsx',
   'ImageLightbox.tsx',
-  'rich-markdown/RichBlocks.tsx'
+  'rich-markdown/RichBlocks.tsx',
+  'paper-reading/PaperReaderPanel.tsx',
+  'paper-reading/PdfPageCanvas.tsx'
 ];
 
 const read = (name: string) => readFileSync(join(sourceDir, name), 'utf8');

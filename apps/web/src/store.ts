@@ -1,5 +1,7 @@
 import { create } from 'zustand';
 import { bi } from './i18n';
+import { loadSessionReadingState, saveSessionReadingState } from './paper-reading/paper-session-memory';
+import { paperTitleMatches } from './paper-reading/paper-utils';
 import type { RouteMode } from './session-url';
 import type { OptimisticMessage } from './timeline';
 
@@ -13,7 +15,7 @@ export type PaneKind = 'primary' | 'secondary';
  * /api/sessions/:id/fs 下并用会话 cwd 做 realpath 收敛，见 fs-paths.ts）。
  * 所以这两种标签靠 anchorSessionId 锚定一个会话，自己不持有会话。
  */
-export type PaneTabKind = 'session' | 'terminal' | 'side-chat' | 'files' | 'raw';
+export type PaneTabKind = 'session' | 'terminal' | 'side-chat' | 'files' | 'paper' | 'raw';
 
 export interface PaneTab {
   /** 标签自身身份，与 sessionId 解耦——同一个会话可以同时开「会话」和「终端」两个标签。 */
@@ -37,6 +39,34 @@ export interface PaneTab {
   filePreviewNonce?: number;
   /** 每次显式请求接管或聚焦实时 Agent PTY 时递增，驱动 TerminalPanel 切到 Agent PTY 并聚焦 xterm。 */
   terminalFocusNonce?: number;
+  /** 论文伴读目标 PDF 路径。 */
+  paperPath?: string;
+  /** 论文伴读目标 paperId（持久化文献库标识）。 */
+  paperId?: string;
+  /** 论文伴读目标显示标题。 */
+  paperTitle?: string;
+  /** 论文伴读目标跳转页码（1-based）。 */
+  paperPage?: number;
+  /** 精准行级定位用的锚点原文短语（可选，命中后居中滚动并脉冲高亮）。 */
+  paperAnchorText?: string;
+  /** 每次点击 PDF 或页码引文递增，驱动 PaperReaderPanel 切换文献或跳转页码。 */
+  paperNonce?: number;
+  /** 是否在无目标文档时自动恢复上次阅读进度（通过 `+` 显式新建的空白阅读标签为 false）。 */
+  paperAutoResume?: boolean;
+}
+
+export interface PaperQuotePayload {
+  paperId: string;
+  title: string;
+  page: number;
+  quote: string;
+}
+
+export interface PaperChatDispatch {
+  id: number;
+  prompt?: string;
+  autoSend: boolean;
+  paperQuote?: PaperQuotePayload;
 }
 
 export type TerminalTargetMode = 'agent' | 'shell';
@@ -48,6 +78,45 @@ interface PaneView {
 
 const paneKey = (id?: string) => id ?? '';
 const emptyPane: PaneView = { paneOpen: false };
+let paperTabSeq = 1;
+const normalizePaperPathKey = (p?: string) =>
+  p ? p.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase() : undefined;
+
+/**
+ * 刷新页面或重新打开某会话时，若内存里还没有该会话的副屏状态，
+ * 检查该会话上次是否开着「阅读模式」：若是则自动恢复副屏、上次 PDF 与页码。
+ */
+function restorePersistedPaperPane(
+  state: Pick<Store, 'tabs' | 'paneViews'>,
+  sessionId: string | undefined
+): { tabs: PaneTab[]; paneViews: Record<string, PaneView>; view: PaneView } | undefined {
+  if (!sessionId) return undefined;
+  const key = paneKey(sessionId);
+  if (state.paneViews[key]) return undefined;
+  const saved = loadSessionReadingState(sessionId);
+  if (!saved?.open) return undefined;
+  const tabId = `paper:${sessionId}`;
+  const title = saved.paperTitle?.trim() || bi('阅读模式', 'Reading Mode');
+  const existing = state.tabs.some(item => item.id === tabId);
+  const tabs = existing
+    ? state.tabs
+    : [
+        ...state.tabs,
+        {
+          id: tabId,
+          kind: 'paper' as const,
+          ownerSessionId: sessionId,
+          anchorSessionId: sessionId,
+          ...(saved.paperId ? { paperId: saved.paperId } : {}),
+          ...(saved.paperTitle ? { paperTitle: saved.paperTitle } : {}),
+          ...(saved.page !== undefined ? { paperPage: saved.page } : {}),
+          paperNonce: 1,
+          title
+        }
+      ];
+  const view: PaneView = { paneOpen: true, activeTabId: tabId };
+  return { tabs, paneViews: { ...state.paneViews, [key]: view }, view };
+}
 
 type Store = {
   /** 主区当前路由语义：root(`/`) / main(`/main`) / home(`/new`) / session(`/sessions/:id`)。 */
@@ -65,6 +134,8 @@ type Store = {
   pendingSessionMessages: Record<string, OptimisticMessage[]>;
   /** 各会话终端面板当前所处的连接模式（Agent PTY / Shell），供阻塞卡片动态切换按钮状态。 */
   terminalModes: Record<string, TerminalTargetMode>;
+  /** 论文伴读发往主会话的快捷指令（翻译/解释立即发送，或引用填入输入框）。 */
+  paperDispatches: Record<string, PaperChatDispatch>;
   setSession(id?: string): void;
   /** 进入/绑定固定主会话主路由 `/main`；传入 resolvedId 指向当前活跃主会话（未加载或未认领时可为 undefined）。 */
   setMainSession(resolvedId?: string): void;
@@ -85,6 +156,17 @@ type Store = {
   openLiveTerminal(sessionId: string, ownerSessionId?: string): void;
   /** 复用右栏单个文件预览标签打开指定文件与可选行号，避免连续点击导致标签爆炸。 */
   openFilePreview(input: { sessionId: string; filePath: string; startLine?: number; endLine?: number; title?: string }): void;
+  /** 在右栏打开或聚焦「阅读模式」标签，支持多篇论文并排标签；newTab=true 始终新开空白阅读标签。 */
+  openPaperReader(input: { sessionId: string; filePath?: string; paperId?: string; title?: string; page?: number; anchorText?: string; newTab?: boolean }): void;
+  /** 打开具体 PDF 后同步该阅读标签的 paperId / 路径 / 标题，供后续复用去重。 */
+  syncPaperTab(tabId: string, info: { paperId?: string; paperPath?: string; title: string }): void;
+  /** 跳转到当前会话阅读模式标签的指定页码（可选附带锚点短语、paperId、标题、路径或显式书名号引用标题；若该论文标签已关闭则尝试自动重新打开）。 */
+  jumpPaperPage(sessionId: string, page: number, anchorText?: string, paperId?: string, paperTitle?: string, paperPath?: string, citationTitle?: string): void;
+  /** 从阅读模式向左侧会话发送快捷提示词（如 AI 总结全部高亮）。 */
+  dispatchPaperPrompt(sessionId: string, prompt: string, autoSend?: boolean): void;
+  /** 从阅读模式把选中段落挂到左侧输入框上方的引用卡片并聚焦输入框（不自动发送）。 */
+  dispatchPaperQuote(sessionId: string, paperQuote: PaperQuotePayload): void;
+  clearPaperDispatch(sessionId: string): void;
   closeTab(id: string): void;
   activateTab(id: string): void;
   /**
@@ -109,11 +191,34 @@ export const useDockStore = create<Store>(set => ({
   sessionDrafts: {},
   pendingSessionMessages: {},
   terminalModes: {},
+  paperDispatches: {},
   setSession: id => set(state => {
+    const restored = restorePersistedPaperPane(state, id);
+    if (restored) {
+      return {
+        routeMode: id ? 'session' : 'root',
+        primarySessionId: id,
+        tabs: restored.tabs,
+        paneViews: restored.paneViews,
+        paneOpen: restored.view.paneOpen,
+        activeTabId: restored.view.activeTabId
+      };
+    }
     const view = state.paneViews[paneKey(id)] ?? emptyPane;
     return { routeMode: id ? 'session' : 'root', primarySessionId: id, paneOpen: view.paneOpen, activeTabId: view.activeTabId };
   }),
   setMainSession: resolvedId => set(state => {
+    const restored = restorePersistedPaperPane(state, resolvedId);
+    if (restored) {
+      return {
+        routeMode: 'main',
+        primarySessionId: resolvedId,
+        tabs: restored.tabs,
+        paneViews: restored.paneViews,
+        paneOpen: restored.view.paneOpen,
+        activeTabId: restored.view.activeTabId
+      };
+    }
     const view = resolvedId ? (state.paneViews[paneKey(resolvedId)] ?? emptyPane) : emptyPane;
     return { routeMode: 'main', primarySessionId: resolvedId, paneOpen: view.paneOpen, activeTabId: view.activeTabId };
   }),
@@ -222,6 +327,256 @@ export const useDockStore = create<Store>(set => ({
     const view: PaneView = { paneOpen: true, activeTabId: tabId };
     return { tabs, paneViews: { ...state.paneViews, [key]: view }, ...(owner === state.primarySessionId ? view : {}) };
   }),
+  openPaperReader: input => set(state => {
+    const owner = state.primarySessionId ?? input.sessionId;
+    const key = paneKey(owner);
+    const normalizedPath = input.filePath?.replace(/\\/g, '/').replace(/\/+$/, '');
+    const pathKey = normalizePaperPathKey(normalizedPath);
+    const fallbackTitle = normalizedPath
+      ? (normalizedPath.split('/').at(-1)?.replace(/\.pdf$/i, '') || bi('阅读模式', 'Reading Mode'))
+      : bi('阅读模式', 'Reading Mode');
+    const title = input.title?.trim() || fallbackTitle;
+    const hasDocTarget = Boolean(input.filePath || input.paperId);
+
+    const makeNewTabId = () => {
+      const base = `paper:${owner}`;
+      if (!state.tabs.some(item => item.id === base)) return base;
+      let candidate = `${base}:${paperTabSeq++}`;
+      while (state.tabs.some(item => item.id === candidate)) {
+        candidate = `${base}:${paperTabSeq++}`;
+      }
+      return candidate;
+    };
+
+    let targetIndex = -1;
+    if (!input.newTab) {
+      if (hasDocTarget) {
+        // 1. 优先复用已经打开同一篇 PDF 的阅读标签（按 paperId 或归一化路径匹配）
+        targetIndex = state.tabs.findIndex(item =>
+          item.kind === 'paper'
+          && item.ownerSessionId === owner
+          && (
+            (input.paperId && item.paperId === input.paperId)
+            || (pathKey && normalizePaperPathKey(item.paperPath) === pathKey)
+          )
+        );
+        // 2. 若还没有打开该篇 PDF，但存在空白阅读标签（未加载任何文档），则直接复用空白标签
+        if (targetIndex < 0) {
+          targetIndex = state.tabs.findIndex(item =>
+            item.kind === 'paper'
+            && item.ownerSessionId === owner
+            && !item.paperId
+            && !item.paperPath
+          );
+        }
+      } else {
+        // 未指定具体文档（如快捷键 Ctrl+Shift+R）：聚焦当前或最近一个阅读标签
+        const activeId = state.paneViews[key]?.activeTabId;
+        targetIndex = state.tabs.findIndex(item => item.kind === 'paper' && item.ownerSessionId === owner && item.id === activeId);
+        if (targetIndex < 0) {
+          for (let i = state.tabs.length - 1; i >= 0; i--) {
+            if (state.tabs[i]!.kind === 'paper' && state.tabs[i]!.ownerSessionId === owner) {
+              targetIndex = i;
+              break;
+            }
+          }
+        }
+      }
+    }
+
+    let tabs: PaneTab[];
+    let tabId: string;
+    if (targetIndex >= 0) {
+      const existing = state.tabs[targetIndex]!;
+      tabId = existing.id;
+      tabs = [...state.tabs];
+      tabs[targetIndex] = {
+        ...existing,
+        ownerSessionId: owner,
+        anchorSessionId: input.sessionId,
+        ...(input.filePath !== undefined ? { paperPath: input.filePath } : {}),
+        ...(input.paperId !== undefined ? { paperId: input.paperId } : input.filePath ? { paperId: undefined } : {}),
+        ...(input.title !== undefined ? { paperTitle: input.title } : {}),
+        ...(input.page !== undefined ? { paperPage: input.page } : {}),
+        paperAnchorText: input.anchorText,
+        paperNonce: (existing.paperNonce ?? 0) + 1,
+        title: (input.filePath || input.paperId || input.title) ? title : (existing.title ?? bi('阅读模式', 'Reading Mode'))
+      };
+    } else {
+      tabId = makeNewTabId();
+      tabs = [...state.tabs, {
+        id: tabId,
+        kind: 'paper',
+        ownerSessionId: owner,
+        anchorSessionId: input.sessionId,
+        ...(input.filePath ? { paperPath: input.filePath } : {}),
+        ...(input.paperId ? { paperId: input.paperId } : {}),
+        ...(input.title ? { paperTitle: input.title } : {}),
+        ...(input.page !== undefined ? { paperPage: input.page } : {}),
+        ...(input.anchorText ? { paperAnchorText: input.anchorText } : {}),
+        paperAutoResume: !input.newTab,
+        paperNonce: 1,
+        title
+      }];
+    }
+
+    const view: PaneView = { paneOpen: true, activeTabId: tabId };
+    if (!input.newTab || hasDocTarget) {
+      saveSessionReadingState(owner, {
+        open: true,
+        ...(input.paperId !== undefined ? { paperId: input.paperId } : {}),
+        ...(input.title !== undefined ? { paperTitle: input.title } : {}),
+        ...(input.page !== undefined ? { page: input.page } : {})
+      });
+    }
+    return { tabs, paneViews: { ...state.paneViews, [key]: view }, ...(owner === state.primarySessionId ? view : {}) };
+  }),
+  syncPaperTab: (tabId, info) => set(state => {
+    const index = state.tabs.findIndex(tab => tab.id === tabId && tab.kind === 'paper');
+    if (index < 0) return {};
+    const existing = state.tabs[index]!;
+    if (
+      existing.title === info.title
+      && existing.paperId === info.paperId
+      && existing.paperPath === info.paperPath
+    ) {
+      return {};
+    }
+    const tabs = [...state.tabs];
+    tabs[index] = {
+      ...existing,
+      title: info.title,
+      paperTitle: info.title,
+      ...(info.paperId !== undefined ? { paperId: info.paperId } : {}),
+      ...(info.paperPath !== undefined ? { paperPath: info.paperPath } : {})
+    };
+    return { tabs };
+  }),
+  jumpPaperPage: (sessionId, page, anchorText, paperId, paperTitle, paperPath, citationTitle) => set(state => {
+    const owner = state.primarySessionId ?? sessionId;
+    const key = paneKey(owner);
+    const nextPage = Math.max(1, Math.trunc(page));
+    const cleanAnchor = anchorText?.trim() || undefined;
+    const pathKey = normalizePaperPathKey(paperPath);
+    const matchesTabTitle = (tab: PaneTab, targetTitle: string) => {
+      if (paperTitleMatches(targetTitle, tab.paperTitle) || paperTitleMatches(targetTitle, tab.title)) return true;
+      const baseName = tab.paperPath?.replace(/\\/g, '/').split('/').at(-1);
+      return Boolean(baseName && paperTitleMatches(targetTitle, baseName));
+    };
+
+    let existingIndex = -1;
+    // 1. 若引文前显式写了《文档标题》，优先按标题精准命中对应的已打开阅读标签（支持同一条回复内跨两篇文档互相引用）
+    if (citationTitle) {
+      existingIndex = state.tabs.findIndex(item => item.kind === 'paper' && item.ownerSessionId === owner && matchesTabTitle(item, citationTitle));
+    }
+    // 2. 若明确知道 paperId（多篇论文并排阅读时），精准命中对应的论文标签
+    if (existingIndex < 0 && paperId) {
+      existingIndex = state.tabs.findIndex(item => item.kind === 'paper' && item.ownerSessionId === owner && item.paperId === paperId);
+    }
+    // 3. 若明确知道 paperPath（例如聊天中直接上传的 PDF），按归一化路径精准命中
+    if (existingIndex < 0 && pathKey) {
+      existingIndex = state.tabs.findIndex(item => item.kind === 'paper' && item.ownerSessionId === owner && normalizePaperPathKey(item.paperPath) === pathKey);
+    }
+    // 4. 若仅有轮次标题（例如历史消息没有 paperId），按标题命中已打开标签
+    if (existingIndex < 0 && paperTitle) {
+      existingIndex = state.tabs.findIndex(item => item.kind === 'paper' && item.ownerSessionId === owner && matchesTabTitle(item, paperTitle));
+    }
+    // 5. 若既没有显式引用标题、也没有轮次绑定论文，回退到当前激活或最近一个阅读标签
+    const hasExplicitTarget = Boolean(citationTitle || paperId || pathKey || paperTitle);
+    if (existingIndex < 0 && !hasExplicitTarget) {
+      const activeId = state.paneViews[key]?.activeTabId;
+      existingIndex = state.tabs.findIndex(item => item.kind === 'paper' && item.ownerSessionId === owner && item.id === activeId);
+      if (existingIndex < 0) {
+        for (let i = state.tabs.length - 1; i >= 0; i--) {
+          if (state.tabs[i]!.kind === 'paper' && state.tabs[i]!.ownerSessionId === owner) {
+            existingIndex = i;
+            break;
+          }
+        }
+      }
+    }
+    if (existingIndex < 0) {
+      // 若指定了 paperId 或 paperPath 但该论文标签已关闭，自动新开标签并跳到目标页与锚点行
+      const reopenTitle = citationTitle?.trim() || paperTitle?.trim();
+      if (paperId || paperPath) {
+        const base = `paper:${owner}`;
+        let tabId = state.tabs.some(item => item.id === base) ? `${base}:${paperTabSeq++}` : base;
+        while (state.tabs.some(item => item.id === tabId)) {
+          tabId = `${base}:${paperTabSeq++}`;
+        }
+        const tabs: PaneTab[] = [...state.tabs, {
+          id: tabId,
+          kind: 'paper',
+          ownerSessionId: owner,
+          anchorSessionId: sessionId,
+          ...(paperId ? { paperId } : {}),
+          ...(paperPath ? { paperPath } : {}),
+          ...(reopenTitle ? { paperTitle: reopenTitle } : {}),
+          paperPage: nextPage,
+          ...(cleanAnchor ? { paperAnchorText: cleanAnchor } : {}),
+          paperAutoResume: false,
+          paperNonce: 1,
+          title: reopenTitle || bi('阅读模式', 'Reading Mode')
+        }];
+        const view: PaneView = { paneOpen: true, activeTabId: tabId };
+        saveSessionReadingState(owner, { open: true, ...(paperId ? { paperId } : {}), page: nextPage });
+        return { tabs, paneViews: { ...state.paneViews, [key]: view }, ...(owner === state.primarySessionId ? view : {}) };
+      }
+      // 显式指定了标题但既未打开也查不到 paperId/path：仍新开标签让阅读器展示明确的「文件已关闭且找不到」提示
+      if (reopenTitle) {
+        const base = `paper:${owner}`;
+        let tabId = state.tabs.some(item => item.id === base) ? `${base}:${paperTabSeq++}` : base;
+        while (state.tabs.some(item => item.id === tabId)) {
+          tabId = `${base}:${paperTabSeq++}`;
+        }
+        const tabs: PaneTab[] = [...state.tabs, {
+          id: tabId,
+          kind: 'paper',
+          ownerSessionId: owner,
+          anchorSessionId: sessionId,
+          paperId: `missing:${reopenTitle}`,
+          paperTitle: reopenTitle,
+          paperPage: nextPage,
+          ...(cleanAnchor ? { paperAnchorText: cleanAnchor } : {}),
+          paperAutoResume: false,
+          paperNonce: 1,
+          title: reopenTitle
+        }];
+        const view: PaneView = { paneOpen: true, activeTabId: tabId };
+        return { tabs, paneViews: { ...state.paneViews, [key]: view }, ...(owner === state.primarySessionId ? view : {}) };
+      }
+      return {};
+    }
+    const existing = state.tabs[existingIndex]!;
+    const tabs = [...state.tabs];
+    tabs[existingIndex] = {
+      ...existing,
+      paperPage: nextPage,
+      paperAnchorText: cleanAnchor,
+      paperNonce: (existing.paperNonce ?? 0) + 1
+    };
+    const view: PaneView = { paneOpen: true, activeTabId: existing.id };
+    saveSessionReadingState(owner, { open: true, page: nextPage, ...(existing.paperId ? { paperId: existing.paperId } : {}) });
+    return { tabs, paneViews: { ...state.paneViews, [key]: view }, ...(owner === state.primarySessionId ? view : {}) };
+  }),
+  dispatchPaperPrompt: (sessionId, prompt, autoSend = true) => set(state => ({
+    paperDispatches: {
+      ...state.paperDispatches,
+      [sessionId]: { id: Date.now() + Math.random(), prompt, autoSend }
+    }
+  })),
+  dispatchPaperQuote: (sessionId, paperQuote) => set(state => ({
+    paperDispatches: {
+      ...state.paperDispatches,
+      [sessionId]: { id: Date.now() + Math.random(), autoSend: false, paperQuote }
+    }
+  })),
+  clearPaperDispatch: sessionId => set(state => {
+    if (!(sessionId in state.paperDispatches)) return {};
+    const paperDispatches = { ...state.paperDispatches };
+    delete paperDispatches[sessionId];
+    return { paperDispatches };
+  }),
   closeTab: id => set(state => {
     const tab = state.tabs.find(item => item.id === id);
     if (!tab) return {};
@@ -233,6 +588,9 @@ export const useDockStore = create<Store>(set => ({
     const previous = state.paneViews[paneKey(owner)] ?? emptyPane;
     // 关掉活跃标签后接上相邻的一个（优先右边，没有就左边），否则右栏会空着但标签还在。
     const view = { ...previous, activeTabId: previous.activeTabId === id ? (siblings[index] ?? siblings[index - 1])?.id : previous.activeTabId };
+    if (tab.kind === 'paper' && owner && !siblings.some(item => item.kind === 'paper')) {
+      saveSessionReadingState(owner, { open: false });
+    }
     return { tabs, paneViews: { ...state.paneViews, [paneKey(owner)]: view }, ...(owner === state.primarySessionId ? view : {}) };
   }),
   activateTab: id => set(state => {
@@ -250,16 +608,33 @@ export const useDockStore = create<Store>(set => ({
   }),
   closeAllTabs: () => set(state => {
     const view = emptyPane;
+    if (state.primarySessionId) saveSessionReadingState(state.primarySessionId, { open: false });
     return { tabs: state.tabs.filter(tab => tab.ownerSessionId !== state.primarySessionId), ...view, activeTabId: undefined, paneViews: { ...state.paneViews, [paneKey(state.primarySessionId)]: view } };
   }),
   togglePane: () => set(state => {
     const view = { ...(state.paneViews[paneKey(state.primarySessionId)] ?? emptyPane), paneOpen: !state.paneOpen };
+    if (state.primarySessionId && view.activeTabId === `paper:${state.primarySessionId}`) {
+      saveSessionReadingState(state.primarySessionId, { open: view.paneOpen });
+    }
     return { paneOpen: view.paneOpen, paneViews: { ...state.paneViews, [paneKey(state.primarySessionId)]: view } };
   }),
   restoreFromUrl: (id, tab, mode) => set(state => {
     const routeMode: RouteMode = mode ?? (id ? 'session' : 'root');
     if (!id) {
       return { routeMode, primarySessionId: undefined, paneOpen: false, activeTabId: undefined };
+    }
+    if (!tab) {
+      const restored = restorePersistedPaperPane(state, id);
+      if (restored) {
+        return {
+          routeMode,
+          primarySessionId: id,
+          tabs: restored.tabs,
+          paneViews: restored.paneViews,
+          paneOpen: restored.view.paneOpen,
+          activeTabId: restored.view.activeTabId
+        };
+      }
     }
     const key = paneKey(id);
     const tabs = tab && !state.tabs.some(item => item.id === tab.id) ? [...state.tabs, { ...tab, ownerSessionId: id }] : state.tabs;
